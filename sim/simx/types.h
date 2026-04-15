@@ -700,7 +700,6 @@ inline std::ostream &operator<<(std::ostream &os, const VpuOpType& type) {
 enum class TcuType {
   WMMA,
   WMMA_SP,
-  META_STORE,
 };
 
 struct IntrTcuArgs {
@@ -708,14 +707,13 @@ struct IntrTcuArgs {
   uint32_t fmt_d  : 4;
   uint32_t step_m : 4;
   uint32_t step_n : 4;
-  uint32_t step_k : 4;
+  //uint32_t sparse_flag : 1;
 };
 
 inline std::ostream &operator<<(std::ostream &os, const TcuType& type) {
   switch (type) {
   case TcuType::WMMA: os << "WMMA"; break;
   case TcuType::WMMA_SP: os << "WMMA_SP"; break;
-  case TcuType::META_STORE: os << "META_STORE"; break;
   default:
     assert(false);
   }
@@ -812,7 +810,14 @@ struct mem_addr_size_t {
 enum class ArbiterType {
   Priority,
   RoundRobin,
-  Matrix
+  Matrix,
+
+  // added for GTO
+  GTO,
+  GTOPatient,
+  GTORoundRobin,
+  GTOSoft
+
 };
 
 inline std::ostream &operator<<(std::ostream &os, const ArbiterType& type) {
@@ -820,6 +825,11 @@ inline std::ostream &operator<<(std::ostream &os, const ArbiterType& type) {
   case ArbiterType::Priority:   os << "Priority"; break;
   case ArbiterType::RoundRobin: os << "RoundRobin"; break;
   case ArbiterType::Matrix:     os << "Matrix"; break;
+  case ArbiterType::GTO:        os << "GTO"; break;
+  case ArbiterType::GTOPatient:     os << "GTOPatient"; break;
+  case ArbiterType::GTORoundRobin:  os << "GTORoundRobin"; break;
+  case ArbiterType::GTOSoft:        os << "GTOSoft"; break;
+
   default: assert(false);
   }
   return os;
@@ -858,7 +868,7 @@ private:
 
 class RoundRobinArbiter : public IArbiterImpl {
 public:
-  RoundRobinArbiter(uint32_t size) : size_(size) {
+  RoundRobinArbiter(uint32_t size) : size_(size) { // this means before reach to {, assign value of size to size_
     this->reset();
   }
 
@@ -937,6 +947,402 @@ private:
   std::vector<std::vector<bool>> priority_matrix_;
 };
 
+// ----------------------------------------------------
+// added for GTO implementation. 
+// ----------------------------------------------------
+class GTOArbiter : public IArbiterImpl {
+public:
+  GTOArbiter(uint32_t size)
+    : size_(size)
+    , prev_requests_(size) {
+    this->reset();
+  }
+
+  // Greedy-Then-Oldest:
+  // 1) If last granted requester is still ready, keep issuing it (Greedy).
+  // 2) Otherwise, select the requester that has been ready the longest (Oldest).
+  uint32_t grant(const BitVector<>& requests) override {
+    assert(requests.size() == size_);
+
+    constexpr uint64_t kAgeInf = uint64_t(-1);
+
+    // Track when each requester first became ready.
+    for (uint32_t i = 0; i < size_; ++i) {
+      bool curr_ready = requests.test(i);
+      bool prev_ready = prev_requests_.test(i);
+      if (curr_ready && !prev_ready) {
+        ready_since_[i] = cycle_;
+      } else if (!curr_ready) {
+        ready_since_[i] = kAgeInf;
+      }
+    }
+
+    prev_requests_ = requests;
+    ++cycle_;
+
+    if (requests.none())
+      return -1;
+
+    // Greedy: keep issuing same warp id while it stays ready.
+    if (greedy_id_ < size_ && requests.test(greedy_id_))
+      return greedy_id_;
+
+    // Oldest: among ready requesters, choose the earliest ready timestamp.
+    uint32_t oldest_id = uint32_t(-1);
+    uint64_t oldest_age = kAgeInf;
+    for (uint32_t i = 0; i < size_; ++i) {
+      if (!requests.test(i))
+        continue;
+      if (ready_since_[i] < oldest_age) {
+        oldest_age = ready_since_[i];
+        oldest_id = i;
+      }
+    }
+
+    // fallback: first ready requester.
+    if (oldest_id == uint32_t(-1)) {
+      for (uint32_t i = 0; i < size_; ++i) {
+        if (requests.test(i)) {
+          oldest_id = i;
+          break;
+        }
+      }
+    }
+
+    greedy_id_ = oldest_id;
+    return oldest_id;
+  }
+
+  void reset() override {
+    greedy_id_ = 0;
+    cycle_ = 0;
+    ready_since_.assign(size_, uint64_t(-1));
+    prev_requests_.reset();
+  }
+
+private:
+  uint32_t size_;
+  uint32_t greedy_id_;
+  uint64_t cycle_;
+  std::vector<uint64_t> ready_since_;
+  BitVector<> prev_requests_;
+};
+
+// ----------------------------------------------------
+// added for GTO Patient Arbiter
+// ----------------------------------------------------
+// class GTOPatientArbiter : public IArbiterImpl {
+// public:
+//   // initialize patient cycle, to 4 cycles
+//   GTOPatientArbiter(uint32_t size, uint32_t patience_threshold = 4) 
+//   : size_(size), patience_threshold_(patience_threshold) { // assign value to private variable. 
+//     this->reset();
+//   }
+
+//   uint32_t grant(const BitVector<>& requests) override {
+//     // strong greedy
+//     if (greedy_id_ != -1) 
+//     {
+//       // if greedy id is ready, then keep greedy.
+//       if (requests.test(greedy_id_)) 
+//       {
+//         patience_counter_ = patience_threshold_;   
+//         return greedy_id_;  
+//       } 
+//       else 
+//       {
+//         // if greed id is not ready any more
+//         if (patience_counter_ > 0) 
+//         {
+//           patience_counter_--; // patient deduct by one.
+//           return -1;
+//         } 
+//         // if no more patient, pick the oldest id. 
+//         greedy_id_ = -1;
+//       }
+//     }
+
+
+//     //  fall back stage.  if id  = -1, then find a new greedy id which is the oldest. 
+//     for (uint32_t i = 0; i < size_; ++i) {
+//       if (requests.test(i)) {
+//         greedy_id_ = i; //  reset greedy id. 
+//         patience_counter_ = patience_threshold_; // reset patient for new id
+//         return greedy_id_;
+//       }
+//     }
+//     return -1; // if no warp read, return stall.
+//   }
+
+//   // reset for initialization.
+//   void reset() override {
+//     greedy_id_ = 0; // initialie to stall. 
+//     patience_counter_ = 0; 
+//   }
+
+// private:
+//   uint32_t size_;
+//   int32_t  greedy_id_;
+//   uint32_t patience_counter_; // current patient, 
+//   uint32_t patience_threshold_; // max patient. 
+// };
+
+
+
+// [Start: New Clock Cycle]
+//            |
+//            v
+//  [Identify all 'Ready' Warps]
+//            |
+//            v
+//  / Is Ready List / --------- Yes --------> [Issue Stall / Pipeline Bubble] ----------------+
+//  /    Empty?     /                                                                         |
+//            |                                                                               |
+//            v No                                                                            |
+//            |                                                                               |
+//  / Is Current Active /       [GREEDY STRATEGY]                                             |
+//  / Warp in Ready     / -Yes-> Continue executing current warp.                             |
+//  / List?             /        Reset Patience Counter to 0. ------------------------------->|
+//            |                                                                               |
+//            v No                                                                            |
+//            |                                                                               |
+//  / Has Patience      /       [PATIENT STRATEGY]                                            |
+//  / Counter Reached   / --No-> Increment Patience Counter & Wait (Issue Bubble).            |
+//  / Threshold?        /        Keep current Active Warp ID unchanged. --------------------->|
+//            |                                                                               |
+//            v Yes                                                                           |
+//            |                                                                               |
+//  [OLDEST STRATEGY]                                                                         |
+//  Select 'Oldest' Warp (by allocation timestamp) from Ready List.                           |
+//  Set as new Active Warp. Reset Patience Counter to 0. ------------------------------------>|
+//                                                                                            |
+//                                                                                            v
+//                                                                                       [End Cycle]
+
+// ----------------------------------------------------
+// added for GTO Patient Arbiter (with strict Timestamp Oldest)
+// ----------------------------------------------------
+class GTOPatientArbiter : public IArbiterImpl {
+public:
+  GTOPatientArbiter(uint32_t size, uint32_t patience_threshold = 4) 
+  : size_(size), patience_threshold_(patience_threshold), prev_requests_(size) {
+    this->reset();
+  }
+
+  uint32_t grant(const BitVector<>& requests) override {
+    constexpr uint64_t kAgeInf = uint64_t(-1);
+
+    // 1. 更新所有 Warp 的“就绪时间戳”
+    for (uint32_t i = 0; i < size_; ++i) {
+      bool curr_ready = requests.test(i);
+      bool prev_ready = prev_requests_.test(i);
+      if (curr_ready && !prev_ready) {
+        ready_since_[i] = cycle_; // recorde the cycle when it' ready
+      } else if (!curr_ready) {
+        ready_since_[i] = kAgeInf; // if not ready, then set to postive inf.
+      }
+    }
+    prev_requests_ = requests;
+    ++cycle_;
+
+    if (requests.none()) {
+      return -1;
+    }
+
+    // (Strong Greedy)
+    if (greedy_id_ != -1) {
+      if (requests.test(greedy_id_)) {
+        patience_counter_ = patience_threshold_;   
+        return greedy_id_;  
+      } else {
+        if (patience_counter_ > 0) {
+          patience_counter_--; 
+          return -1; // patient, wait for another cycle
+        } 
+        greedy_id_ = -1; // previouse greedy id is envoked
+
+      }
+    }
+
+    // if can't greedy then Fallback to the oldest warp
+    uint32_t oldest_id = uint32_t(-1);
+    uint64_t oldest_age = kAgeInf;
+    for (uint32_t i = 0; i < size_; ++i) {
+      if (requests.test(i) && ready_since_[i] < oldest_age) {
+        oldest_age = ready_since_[i];
+        oldest_id = i;
+      }
+    }
+
+    // send the oldest warp to new greedy warp. 
+    if (oldest_id != uint32_t(-1)) {
+      greedy_id_ = oldest_id; 
+      patience_counter_ = patience_threshold_; 
+      return greedy_id_;
+    }
+
+    return -1; 
+  }
+
+  void reset() override {
+    greedy_id_ = -1; // has to be -1, means no greedy warp yet, for cold start 
+    patience_counter_ = 0; 
+    cycle_ = 0;
+    ready_since_.assign(size_, uint64_t(-1));
+    prev_requests_.reset();
+  }
+
+private:
+  uint32_t size_;
+  int32_t  greedy_id_;
+  uint32_t patience_counter_; 
+  uint32_t patience_threshold_; 
+  uint64_t cycle_;                       // cycle count.
+  std::vector<uint64_t> ready_since_;    // recorde the cycle when warp is ready. 
+  BitVector<> prev_requests_;            // recorde the ready states from previouse cycle
+};
+
+
+// ----------------------------------------------------
+// GTO soft arbiter (with strict Timestamp Oldest)
+// ----------------------------------------------------
+class GTOSoftArbiter : public IArbiterImpl {
+public:
+  GTOSoftArbiter(uint32_t size, uint32_t patience_threshold = 4) 
+  : size_(size), patience_threshold_(patience_threshold), prev_requests_(size) {
+    this->reset();
+  }
+
+  uint32_t grant(const BitVector<>& requests) override {
+    constexpr uint64_t kAgeInf = uint64_t(-1);
+
+    // 1. update the ready time stemp for all warp 
+    for (uint32_t i = 0; i < size_; ++i) {
+      bool curr_ready = requests.test(i);
+      bool prev_ready = prev_requests_.test(i);
+      if (curr_ready && !prev_ready) {
+        ready_since_[i] = cycle_;
+      } else if (!curr_ready) {
+        ready_since_[i] = kAgeInf;
+      }
+    }
+    prev_requests_ = requests;
+    ++cycle_;
+
+    if (requests.none()) {
+      return -1;
+    }
+
+    // try to greedy
+    if (greedy_id_ != -1) {
+      if (requests.test(greedy_id_)) {
+        patience_counter_ = patience_threshold_;   
+        return greedy_id_;  
+      } else {
+        if (patience_counter_ > 0) {
+          patience_counter_--; 
+          // soft GTO: do not return return -1，find new greed warp
+        } else {
+          greedy_id_ = -1; // previouse greedy id is envoked
+        }
+      }
+    }
+
+    // find the warp with smallest cycle count to be new greedy id. 
+    uint32_t oldest_id = uint32_t(-1);
+    uint64_t oldest_age = kAgeInf;
+    for (uint32_t i = 0; i < size_; ++i) {
+      if (requests.test(i) && ready_since_[i] < oldest_age) {
+        oldest_age = ready_since_[i];
+        oldest_id = i;
+      }
+    }
+
+    // if can find a ready warp to set to new greedy id.
+    if (oldest_id != uint32_t(-1)) {
+      // set to greedy id and reset patient counter. 
+      if (greedy_id_ == -1) {
+        greedy_id_ = oldest_id; 
+        patience_counter_ = patience_threshold_;
+      }
+      // if greedy_id_ != -1，means in soft state
+      // return oldest_id，but does not change greedy_id_
+      return oldest_id;
+    }
+    
+    return -1; 
+  }
+
+  void reset() override {
+    greedy_id_ = -1; 
+    patience_counter_ = 0; 
+    cycle_ = 0;
+    ready_since_.assign(size_, uint64_t(-1));
+    prev_requests_.reset();
+  }
+
+private:
+  uint32_t size_;
+  int32_t  greedy_id_;
+  uint32_t patience_counter_; 
+  uint32_t patience_threshold_; 
+  uint64_t cycle_;                       // cycle counter 
+  std::vector<uint64_t> ready_since_;    // to recorde the ready time of each warp.
+  BitVector<> prev_requests_;            // recorde ready state of each warp. 
+};
+
+
+
+// ----------------------------------------------------
+// added for GTO RR implementation. 
+// ----------------------------------------------------
+//TODO:
+class GTORoundRobinArbiter : public IArbiterImpl {
+public:
+  GTORoundRobinArbiter(uint32_t size) : size_(size) {
+    this->reset();
+  }
+
+  uint32_t grant(const BitVector<>& requests) override {
+    if (requests.none()) {
+      return -1;
+    }
+
+    // if greedy still ready, then keep greedy.
+    if (greedy_id_ != -1 && requests.test(greedy_id_)) {
+      return greedy_id_;
+    }
+
+    // if greedy id not ready, start from greedy to RoundRobin.
+    uint32_t start_idx = (last_grant_ + 1) % size_;
+    
+    for (uint32_t i = 0; i < size_; ++i) {
+      uint32_t idx = (start_idx + i) % size_; // to Round
+      if (requests.test(idx)) {
+        greedy_id_ = idx;   // update greedy id.
+        last_grant_ = idx;  // update RR start point. 
+        return idx;
+      }
+    }
+
+    return -1;
+  }
+
+  void reset() override {
+    greedy_id_ = -1;
+    last_grant_ = 0; // might need to change from 0 to -1, so (last_grant_ + 1) % size_ = 0 for the first loop, wont skip 0
+  }
+
+private:
+  uint32_t size_;
+  int32_t  greedy_id_;  // current Greedy id
+  uint32_t last_grant_; // previouse greedy id (fro updating Round Robin pointer)
+};
+
+
+
+
+
 class Arbiter {
 public:
   Arbiter(ArbiterType type = ArbiterType::Priority, uint32_t size = 0) {
@@ -950,6 +1356,22 @@ public:
     case ArbiterType::Matrix:
       impl_ = std::make_shared<MatrixArbiter>(size);
       break;
+
+    // added for GTO arbiter, then core will able to use GTO logic. 
+    case ArbiterType::GTO:
+      impl_ = std::make_shared<GTOArbiter>(size); // this will create a GTO arbiter, and save in the impl_ pointer
+      break;
+    case ArbiterType::GTOPatient:
+      impl_ = std::make_shared<GTOPatientArbiter>(size); 
+      break;
+    case ArbiterType::GTOSoft:
+      impl_ = std::make_shared<GTOSoftArbiter>(size);
+      break;
+    case ArbiterType::GTORoundRobin:
+      impl_ = std::make_shared<GTORoundRobinArbiter>(size);
+      break;
+
+
     default:
       assert(false); // Should never reach here
     }

@@ -30,6 +30,22 @@
 
 using namespace vortex;
 
+// ----------------------------------------------------
+// added for front end GTO RR implementation. 
+// ----------------------------------------------------
+enum class FrontendSchedPolicy {
+  Original,   
+  RoundRobin, 
+  GTO         
+};
+
+// arbitration swtich. 
+static constexpr FrontendSchedPolicy EMU_FRONTEND_SCHED_POLICY = FrontendSchedPolicy::Original;
+// static constexpr FrontendSchedPolicy EMU_FRONTEND_SCHED_POLICY = FrontendSchedPolicy::RoundRobin;
+// static constexpr FrontendSchedPolicy EMU_FRONTEND_SCHED_POLICY = FrontendSchedPolicy::GTO;
+
+
+
 warp_t::warp_t(uint32_t num_threads)
   : ireg_file(MAX_NUM_REGS, std::vector<Word>(num_threads))
   , freg_file(MAX_NUM_REGS, std::vector<uint64_t>(num_threads))
@@ -125,6 +141,24 @@ void Emulator::reset() {
   #endif
 
   wspawn_.valid = false;
+
+
+  // ----------------------------------------------------
+  // added for front end GTO RR implementation. 
+  // ----------------------------------------------------
+
+  // if there are warps, then set the targtet to last warp, so when first cycle, pointer + 1 and mod will pointing to warp 0.
+  // if no warp then set to 0 for safty. 
+  rr_last_warp_ = arch_.num_warps() > 0 ? arch_.num_warps() - 1 : 0; 
+
+  // set all to -1 means just started no warp is ready.
+  ready_since_.assign(arch_.num_warps(), uint64_t(-1));
+
+  //set to 0 means no wary is ready yet. 
+  prev_ready_warps_.reset();
+  sched_cycle_ = 0;
+  greedy_warp_ = 0;
+  greedy_valid_ = false;
 }
 
 void Emulator::attach_ram(RAM* ram) {
@@ -151,6 +185,9 @@ uint32_t Emulator::fetch(uint32_t wid, uint64_t uuid) {
 instr_trace_t* Emulator::step() {
   int scheduled_warp = -1;
 
+  // for use of negative inf user. 
+  constexpr uint64_t kAgeInf = uint64_t(-1);
+
   // process pending wspawn when we are down to a single active warp
   if (wspawn_.valid && active_warps_.count() == 1) {
     DP(3, "*** Activate " << (wspawn_.num_warps-1) << " warps at PC: " << std::hex << wspawn_.nextPC << std::dec);
@@ -167,14 +204,103 @@ instr_trace_t* Emulator::step() {
   }
 
   // find next ready warp
-  for (size_t wid = 0, nw = arch_.num_warps(); wid < nw; ++wid) {
-    bool warp_active = active_warps_.test(wid);
-    bool warp_stalled = stalled_warps_.test(wid);
-    if (warp_active && !warp_stalled) {
-      scheduled_warp = wid;
-      break;
+  // for (size_t wid = 0, nw = arch_.num_warps(); wid < nw; ++wid) {
+  //   bool warp_active = active_warps_.test(wid);
+  //   bool warp_stalled = stalled_warps_.test(wid);
+  //   if (warp_active && !warp_stalled) {
+  //     scheduled_warp = wid;
+  //     break;
+  //   }
+  // }
+
+
+  // ----------------------------------------------------
+  // added for front end GTO RR implementation. 
+  // so able to switch arbitration logic 
+  // ----------------------------------------------------
+  uint32_t num_warps = arch_.num_warps();
+  // origignal priority logic 
+  if constexpr (EMU_FRONTEND_SCHED_POLICY == FrontendSchedPolicy::Original) {
+    // alwasy start from warp 0 and issue if it's ready. 
+    for (size_t wid = 0; wid < num_warps; ++wid) {
+      if (active_warps_.test(wid) && !stalled_warps_.test(wid)) {
+        scheduled_warp = wid;
+        break;
+      }
     }
+  } 
+  // added RR logic
+  else if constexpr (EMU_FRONTEND_SCHED_POLICY == FrontendSchedPolicy::RoundRobin) {
+    if (num_warps != 0) {
+      uint32_t start = (rr_last_warp_ + 1) % num_warps; //set the next warp to be starting warp
+      for (uint32_t i = 0; i < num_warps; ++i) {
+        uint32_t wid = (start + i) % num_warps;
+        // if still active and not stalled, then issue this warp. 
+        if (active_warps_.test(wid) && !stalled_warps_.test(wid)) {
+          scheduled_warp = int(wid);
+          rr_last_warp_ = wid;
+          break;
+        }
+      }
+    }
+  } 
+  // added GTO logic
+  else if constexpr (EMU_FRONTEND_SCHED_POLICY == FrontendSchedPolicy::GTO) {
+    // use previouse ready status and current ready status to update time stemp
+    for (uint32_t wid = 0; wid < num_warps; ++wid) {
+      bool curr_ready = active_warps_.test(wid) && !stalled_warps_.test(wid);
+      bool prev_ready = prev_ready_warps_.test(wid);
+      if (curr_ready && !prev_ready) {
+        ready_since_[wid] = sched_cycle_;
+      } 
+      // if not ready, set time stemp to -inf
+      else if (!curr_ready) {
+        ready_since_[wid] = kAgeInf;
+      }
+    }
+
+    // check the greedy warp is stillready or not. 
+    bool greedy_is_ready = false;
+    if (greedy_warp_ < num_warps) {
+      greedy_is_ready = active_warps_.test(greedy_warp_) && !stalled_warps_.test(greedy_warp_);
+    }
+
+    // if greedy is ready then keep issuing it. 
+    if (greedy_valid_ && greedy_warp_ < num_warps && greedy_is_ready) {
+      scheduled_warp = int(greedy_warp_);
+    } 
+    // if greed is not ready then find the oldest one
+    else {
+      uint32_t oldest_warp = uint32_t(-1);
+      uint64_t oldest_age = kAgeInf;
+      // find the warp with smallest time stemp
+      for (uint32_t wid = 0; wid < num_warps; ++wid) {
+        if (!(active_warps_.test(wid) && !stalled_warps_.test(wid))) continue;
+        if (ready_since_[wid] < oldest_age) { 
+          oldest_age = ready_since_[wid];
+          oldest_warp = wid;
+        }
+      }
+      // if we find a warp, then choose it to issue and update to greedy id
+      // and tago the valid 
+      if (oldest_warp != uint32_t(-1)) {
+        scheduled_warp = int(oldest_warp);
+        greedy_warp_ = oldest_warp;
+        greedy_valid_ = true;
+      } 
+      // if do not find a warp, tago the valid to show no greedy id avaliable.
+      else {
+        greedy_valid_ = false;
+      }
+    }
+
+    // update the prev_ready_warps_ recorde
+    prev_ready_warps_ = active_warps_ & ~stalled_warps_; 
+    // increment cycle count. 
+    ++sched_cycle_;
   }
+
+
 
   // Any active warp to schedule ?
   if (scheduled_warp == -1)

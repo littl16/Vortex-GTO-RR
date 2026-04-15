@@ -174,6 +174,17 @@ private:
   wspawn_t    wspawn_;
 
   PoolAllocator<Instr, 64> instr_pool_;
+
+
+  // ----------------------------------------------------
+  // added for implementing GTO in emulator.
+  // ----------------------------------------------------
+  std::vector<uint64_t> ready_since_; // time stemp for GTO
+  WarpMask    prev_ready_warps_; // recorde for previouse wart ready states for GTO.
+  uint64_t    sched_cycle_;     // recorde the cycle count to be time stemp
+  uint32_t    greedy_warp_;    // Greedy warp id 
+  bool        greedy_valid_;  // indicate if we actually have a greed or not. 
+  uint32_t    rr_last_warp_; // recorde for previosue RR wrap id, so so next cycle start RR from this warp. 
 };
 
 }

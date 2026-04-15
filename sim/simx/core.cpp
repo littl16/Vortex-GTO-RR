@@ -29,6 +29,10 @@
 #include "debug.h"
 #include "constants.h"
 
+// added for log issed warp id.
+#include <fstream>
+
+
 using namespace vortex;
 
 Core::Core(const SimContext& ctx,
@@ -61,7 +65,11 @@ Core::Core(const SimContext& ctx,
   , decode_latch_(ctx, "decode_latch", 1, 2)
   , pending_icache_(arch_.num_warps())
   , commit_arbs_(ISSUE_WIDTH)
-  , ibuffer_arbs_(ISSUE_WIDTH, {ArbiterType::RoundRobin, PER_ISSUE_WARPS})
+  // , ibuffer_arbs_(ISSUE_WIDTH, {ArbiterType::RoundRobin, PER_ISSUE_WARPS})
+  , ibuffer_arbs_(ISSUE_WIDTH, {ArbiterType::GTO, PER_ISSUE_WARPS}) 
+  // , ibuffer_arbs_(ISSUE_WIDTH, {ArbiterType::GTOPatient, PER_ISSUE_WARPS})
+  // , ibuffer_arbs_(ISSUE_WIDTH, {ArbiterType::GTOSoft, PER_ISSUE_WARPS})
+  // , ibuffer_arbs_(ISSUE_WIDTH, {ArbiterType::GTORoundRobin, PER_ISSUE_WARPS})
 {
   char sname[100];
 
@@ -412,7 +420,42 @@ void Core::issue() {
       // select one instruction from ready set
       auto w = ibuffer_arbs_.at(iw).grant(ready_set);
       uint32_t wid = w * ISSUE_WIDTH + iw;
-      auto& ibuffer = ibuffers_.at(wid);
+
+      //====================================
+      // //create a vector that store multiple previouse issued warp id 
+      // static std::vector<uint32_t> last_issued_wid(ISSUE_WIDTH, 0xFFFFFFFF);
+      // bool is_greedy = (wid == last_issued_wid[iw]);
+      // last_issued_wid[iw] = wid; // update
+
+      // // get the depth, of ibuffer, which is how many instr left in ibuff.
+      // auto& ibuffer = ibuffers_.at(wid);
+      // uint32_t current_ibuf_size = ibuffer->size();
+
+      // // write to log
+      // // static ensure only open once for simulation
+      // // app means append, means append later simulation history 
+      // // static std::ofstream issue_logger("issue_history.log", std::ios::app);
+      // static std::ofstream issue_logger("issue_history.log");
+
+      // // for logging warp greedy history
+      // if (issue_logger.is_open()) {
+      //     issue_logger << "Cycle: " << perf_stats_.cycles 
+      //                  << " | Core: " << this->name() 
+      //                  << " | Issue Slot: " << iw 
+      //                  << " | Ready Mask: " << ready_set 
+      //                  << " | Granted Local ID: " << w 
+      //                  << " | Global Warp ID: " << wid 
+      //                  << " | I-Buf Size: " << current_ibuf_size;
+          
+      //     // add greedy tag when happens.
+      //     if (is_greedy) {
+      //         issue_logger << " | *** GREEDY MATCH! ***";
+      //     }
+      //     issue_logger << "\n"; // \n faster than std::endl 
+      // }
+      //====================================
+
+      auto& ibuffer = ibuffers_.at(wid); // removed this because used for log already 
       auto trace = ibuffer->peek();
       // to operand stage
       if (operands_.at(iw)->Input.try_send(trace)) {
