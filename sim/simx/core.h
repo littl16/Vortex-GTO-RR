@@ -197,12 +197,53 @@ public:
 
 private:
 
+  //Following are added for DVFS
+
+  enum class DvfsInstrClass {
+    Neutral,
+    Memory,
+    IntCompute,
+    FloatCompute,
+  };
+
+  enum class DvfsFreqState {
+    Low,
+    Base,
+    High,
+  };
+
+  struct DvfsMixStats {
+    uint64_t memory = 0;
+    uint64_t int_compute = 0;
+    uint64_t float_compute = 0;
+  };
+  //=============================
+
   void schedule();
   void fetch();
   void decode();
   void issue();
   void execute();
   void commit();
+
+  //Following are added for DVFS
+  void dvfs_reset();    
+  void dvfs_update_epoch();     // finish current epoch and start next one.
+  void dvfs_log_epoch(const DvfsMixStats& ibuffer_snapshot) const; // write a epoch of in to a log
+  void dvfs_record_ibuffer_enqueue(instr_trace_t* trace); // update counter when new instr push into i buffer. 
+  void dvfs_record_ibuffer_dequeue(instr_trace_t* trace); // decrement the counter when instr is issued. 
+  void dvfs_record_issue(instr_trace_t* trace); // recorde amount of instr issued this epoch
+  void dvfs_record_commit(instr_trace_t* trace);  // recorde amount of instr commited this epoch
+  DvfsMixStats dvfs_ibuffer_snapshot() const;  // total instr for different kind in the core, for entire core. 
+  static void dvfs_apply_mix_delta(DvfsMixStats* stats, DvfsInstrClass instr_class, int64_t delta); //  a function to update DvfsMixStats 
+  static DvfsInstrClass dvfs_classify_instr(instr_trace_t* trace);  // classify instructions
+  static DvfsFreqState dvfs_predict_freq(const DvfsMixStats& ibuffer_snapshot);   //use current i buffer status to predict freq. 
+  static const char* dvfs_freq_to_string(DvfsFreqState state);   // conver the enum type to stinrg, fpr log.
+  static bool dvfs_is_transition_lsu_candidate(instr_trace_t* trace);  // distinguish the instruction is LSU or not. 
+
+  // 新增这一行声明：
+  static uint32_t dvfs_transition_cost(DvfsFreqState from, DvfsFreqState to); // added for look up table/ 
+  //============================= 
 
   uint32_t core_id_;
   Socket* socket_;
@@ -238,6 +279,18 @@ private:
   std::list<instr_trace_t*, PoolAllocator<instr_trace_t*, 64>> pending_instrs_;
 
   uint64_t pending_ifetches_;
+
+  //Following are added for DVFS
+  uint64_t dvfs_epoch_cycles_;
+  // uint32_t dvfs_boost_transition_cycles_; // no need anymore since switch to look up table for better performance model. 
+  uint64_t dvfs_epoch_start_cycle_;
+  DvfsFreqState dvfs_epoch_freq_state_;
+  uint32_t dvfs_boost_transition_remaining_;
+  bool dvfs_epoch_transition_active_;
+  std::vector<DvfsMixStats> dvfs_ibuffer_mix_;
+  DvfsMixStats dvfs_epoch_issued_mix_;
+  DvfsMixStats dvfs_epoch_committed_mix_;
+  //=============================
 
   mutable PerfStats perf_stats_;
 

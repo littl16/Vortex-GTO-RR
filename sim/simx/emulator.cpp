@@ -40,8 +40,8 @@ enum class FrontendSchedPolicy {
 };
 
 // arbitration swtich. 
-static constexpr FrontendSchedPolicy EMU_FRONTEND_SCHED_POLICY = FrontendSchedPolicy::Original;
-// static constexpr FrontendSchedPolicy EMU_FRONTEND_SCHED_POLICY = FrontendSchedPolicy::RoundRobin;
+// static constexpr FrontendSchedPolicy EMU_FRONTEND_SCHED_POLICY = FrontendSchedPolicy::Original;
+static constexpr FrontendSchedPolicy EMU_FRONTEND_SCHED_POLICY = FrontendSchedPolicy::RoundRobin;
 // static constexpr FrontendSchedPolicy EMU_FRONTEND_SCHED_POLICY = FrontendSchedPolicy::GTO;
 
 

@@ -64,6 +64,20 @@ Core::Core(const SimContext& ctx,
   , fetch_latch_(ctx, "fetch_latch", 1, 2)
   , decode_latch_(ctx, "decode_latch", 1, 2)
   , pending_icache_(arch_.num_warps())
+
+  // added for DVFS
+  , dvfs_epoch_cycles_(1000)
+  // , dvfs_boost_transition_cycles_(8)
+  , dvfs_epoch_start_cycle_(0)
+  , dvfs_epoch_freq_state_(DvfsFreqState::Base)
+  , dvfs_boost_transition_remaining_(0)
+  , dvfs_epoch_transition_active_(false)
+  , dvfs_ibuffer_mix_(arch.num_warps())
+  , dvfs_epoch_issued_mix_()
+  , dvfs_epoch_committed_mix_()
+  //=======================================
+
+
   , commit_arbs_(ISSUE_WIDTH)
   // , ibuffer_arbs_(ISSUE_WIDTH, {ArbiterType::RoundRobin, PER_ISSUE_WARPS})
   , ibuffer_arbs_(ISSUE_WIDTH, {ArbiterType::GTO, PER_ISSUE_WARPS}) 
@@ -246,6 +260,9 @@ void Core::reset() {
 #endif
 
   perf_stats_ = PerfStats();
+
+  // also reset DVFS.
+  this->dvfs_reset();
 }
 
 void Core::tick() {
@@ -262,7 +279,18 @@ void Core::tick() {
   this->fetch();
   this->schedule();
 
+
+  if (dvfs_boost_transition_remaining_ != 0) {
+    dvfs_epoch_transition_active_ = true;
+    --dvfs_boost_transition_remaining_;
+  }
+
   ++perf_stats_.cycles;
+  if ((perf_stats_.cycles - dvfs_epoch_start_cycle_) >= dvfs_epoch_cycles_) {
+    this->dvfs_update_epoch();
+  }
+
+  // ++perf_stats_.cycles; // duplicated 
   DPN(2, std::flush);
 }
 
@@ -370,6 +398,9 @@ void Core::decode() {
   // insert to ibuffer
   ibuffer->push(trace);
 
+  // added for DVFS, count what type of instr going into ibuffer.
+  this->dvfs_record_ibuffer_enqueue(trace);
+
   decode_latch_.pop();
 }
 
@@ -417,8 +448,35 @@ void Core::issue() {
     }
 
     if (ready_set.any()) {
+      // added for DVFS
+      BitVector<> selected_ready_set = ready_set;
+
+      if (dvfs_boost_transition_remaining_ != 0) {
+        // 升频和降频都优先发射 LSU 指令
+        // 原因：
+        //   升频时 → 把 compute 留在 ibuffer，等频率升上去再发，效益最大
+        //   降频时 → LSU 内存延迟长（几十~几百 cycle），足以掩盖 transition 代价
+        //             pipeline gate 期间内存请求仍在路上，不浪费
+        BitVector<> memory_ready_set(PER_ISSUE_WARPS);
+        for (uint32_t w = 0; w < PER_ISSUE_WARPS; ++w) {
+          if (!ready_set.test(w))
+            continue;
+          uint32_t wid = w * ISSUE_WIDTH + iw;
+          auto trace = ibuffers_.at(wid)->peek();
+          if (dvfs_is_transition_lsu_candidate(trace)) {
+            memory_ready_set.set(w);
+          }
+        }
+        // 如果有 LSU 指令就优先；如果没有则 fallback 到完整 ready_set，避免饿死
+        if (memory_ready_set.any()) {
+          selected_ready_set = memory_ready_set;
+        }
+      }
+
+
       // select one instruction from ready set
-      auto w = ibuffer_arbs_.at(iw).grant(ready_set);
+      // auto w = ibuffer_arbs_.at(iw).grant(ready_set);
+      auto w = ibuffer_arbs_.at(iw).grant(selected_ready_set);
       uint32_t wid = w * ISSUE_WIDTH + iw;
 
       //====================================
@@ -464,6 +522,9 @@ void Core::issue() {
           // update scoreboard
           scoreboard_.reserve(trace);
         }
+        //added for DVFS.
+        this->dvfs_record_issue(trace);
+        this->dvfs_record_ibuffer_dequeue(trace);
         ibuffer->pop();
       }
     }
@@ -538,6 +599,8 @@ void Core::commit() {
     #endif
       default: assert(false);
       }
+      // added for DVFS
+      this->dvfs_record_commit(trace);
       // track committed instructions
       perf_stats_.instrs += 1;
     #ifdef EXT_V_ENABLE
@@ -764,3 +827,344 @@ void Core::set_satp(uint64_t satp) {
   // emulator_.set_csr(VX_CSR_SATP,satp,0,0); //JAEWON wit, tid???
 }
 #endif
+
+
+
+// Below are added fucntion for DVFS. 
+
+void Core::dvfs_apply_mix_delta(DvfsMixStats* stats, DvfsInstrClass instr_class, int64_t delta) {
+  if (nullptr == stats || DvfsInstrClass::Neutral == instr_class || 0 == delta) {
+    return;
+  }
+
+  auto apply_delta = [delta](uint64_t* value) {
+    assert(value != nullptr);
+    if (delta > 0) {
+      *value += uint64_t(delta);
+    } else {
+      uint64_t amount = uint64_t(-delta);
+      assert(*value >= amount);
+      *value -= amount;
+    }
+  };
+
+  switch (instr_class) {
+  case DvfsInstrClass::Memory:
+    apply_delta(&stats->memory);
+    break;
+  case DvfsInstrClass::IntCompute:
+    apply_delta(&stats->int_compute);
+    break;
+  case DvfsInstrClass::FloatCompute:
+    apply_delta(&stats->float_compute);
+    break;
+  case DvfsInstrClass::Neutral:
+    break;
+  default:
+    assert(false);
+  }
+}
+
+Core::DvfsInstrClass Core::dvfs_classify_instr(instr_trace_t* trace) {
+  assert(trace != nullptr);
+
+  if (std::get_if<AluType>(&trace->op_type)
+   || std::get_if<MdvType>(&trace->op_type)
+   || std::get_if<VoteType>(&trace->op_type)
+   || std::get_if<ShflType>(&trace->op_type)) {
+    return DvfsInstrClass::IntCompute;
+  }
+
+  if (std::get_if<FpuType>(&trace->op_type)) {
+    return DvfsInstrClass::FloatCompute;
+  }
+
+  if (auto lsu_type = std::get_if<LsuType>(&trace->op_type)) {
+    return (*lsu_type == LsuType::FENCE) ? DvfsInstrClass::Neutral : DvfsInstrClass::Memory;
+  }
+
+  if (std::get_if<AmoType>(&trace->op_type)) {
+    return DvfsInstrClass::Memory;
+  }
+
+  if (std::get_if<BrType>(&trace->op_type)
+   || std::get_if<CsrType>(&trace->op_type)
+   || std::get_if<WctlType>(&trace->op_type)) {
+    return DvfsInstrClass::Neutral;
+  }
+
+#ifdef EXT_V_ENABLE
+  if (std::get_if<VlsType>(&trace->op_type)) {
+    return DvfsInstrClass::Memory;
+  }
+  if (std::get_if<VopType>(&trace->op_type)) {
+    return DvfsInstrClass::FloatCompute;
+  }
+  if (std::get_if<VsetType>(&trace->op_type)) {
+    return DvfsInstrClass::Neutral;
+  }
+#endif
+
+#ifdef EXT_TCU_ENABLE
+  if (std::get_if<TcuType>(&trace->op_type)) {
+    return DvfsInstrClass::FloatCompute;
+  }
+#endif
+
+#ifdef EXT_DXA_ENABLE
+  if (std::get_if<DxaType>(&trace->op_type)) {
+    return DvfsInstrClass::Neutral;
+  }
+#endif
+
+  return DvfsInstrClass::Neutral;
+}
+
+Core::DvfsFreqState Core::dvfs_predict_freq(const DvfsMixStats& ibuffer_snapshot) {
+  uint64_t total = ibuffer_snapshot.memory
+                 + ibuffer_snapshot.int_compute
+                 + ibuffer_snapshot.float_compute;
+  double score = (1.0 * double(ibuffer_snapshot.int_compute)
+               + 2.0 * double(ibuffer_snapshot.float_compute))
+               / double(std::max<uint64_t>(1, total));
+  if (score >= 0.8) {
+    return DvfsFreqState::High;
+  }
+  if (score <= 0.35) {
+    return DvfsFreqState::Low;
+  }
+  return DvfsFreqState::Base;
+}
+
+const char* Core::dvfs_freq_to_string(DvfsFreqState state) {
+  switch (state) {
+  case DvfsFreqState::Low:
+    return "LOW";
+  case DvfsFreqState::Base:
+    return "BASE";
+  case DvfsFreqState::High:
+    return "HIGH";
+  default:
+    assert(false);
+    return "UNKNOWN";
+  }
+}
+
+bool Core::dvfs_is_transition_lsu_candidate(instr_trace_t* trace) {
+  if (nullptr == trace) {
+    return false;
+  }
+
+  if (auto lsu_type = std::get_if<LsuType>(&trace->op_type)) {
+    return (*lsu_type == LsuType::LOAD) || (*lsu_type == LsuType::STORE);
+  }
+
+#ifdef EXT_V_ENABLE
+  if (std::get_if<VlsType>(&trace->op_type)) {
+    return true;
+  }
+#endif
+
+  return false;
+}
+
+Core::DvfsMixStats Core::dvfs_ibuffer_snapshot() const {
+  DvfsMixStats snapshot;
+  for (const auto& per_warp : dvfs_ibuffer_mix_) {
+    snapshot.memory += per_warp.memory;
+    snapshot.int_compute += per_warp.int_compute;
+    snapshot.float_compute += per_warp.float_compute;
+  }
+  return snapshot;
+}
+
+
+void Core::dvfs_log_epoch(const DvfsMixStats& ibuffer_snapshot) const {
+  static std::ofstream dvfs_pretty_log;
+  static std::ofstream dvfs_csv_log;
+  static bool pretty_header_written = false;
+  static bool csv_header_written = false;
+
+  auto write_mix = [](std::ostream& os, const char* label, const DvfsMixStats& stats) {
+    os << label
+       << "(mem=" << stats.memory
+       << ", int=" << stats.int_compute
+       << ", float=" << stats.float_compute
+       << ')';
+  };
+
+  if (!dvfs_pretty_log.is_open()) {
+    dvfs_pretty_log.open("simx_dvfs_epoch.log", std::ios::out);
+  }
+
+  if (!dvfs_csv_log.is_open()) {
+    dvfs_csv_log.open("simx_dvfs_epoch.csv", std::ios::out);
+  }
+
+  if (!dvfs_pretty_log.is_open() && !dvfs_csv_log.is_open()) {
+    return;
+  }
+
+  if (dvfs_pretty_log.is_open() && !pretty_header_written) {
+    dvfs_pretty_log << "# DVFS epoch log (human-readable)\n"
+                    << "# Fields: epoch, cycles, core, freq, transition_active | "
+                    << "ibuf(mem/int/float) | issued(mem/int/float) | committed(mem/int/float)\n";
+    pretty_header_written = true;
+  }
+
+  if (dvfs_csv_log.is_open() && !csv_header_written) {
+    dvfs_csv_log << "cycle_start,cycle_end,core,predicted_freq,"
+                 << "ibuf_mem,ibuf_int,ibuf_float,"
+                 << "issued_mem,issued_int,issued_float,"
+                 << "committed_mem,committed_int,committed_float,"
+                 << "transition_active\n";
+    csv_header_written = true;
+  }
+
+  uint64_t epoch_idx = dvfs_epoch_start_cycle_ / std::max<uint64_t>(1, dvfs_epoch_cycles_);
+  uint64_t epoch_end_cycle = perf_stats_.cycles - 1;
+
+  if (dvfs_pretty_log.is_open()) {
+    dvfs_pretty_log << "epoch=" << epoch_idx
+                    << " cycles=" << dvfs_epoch_start_cycle_ << '-' << epoch_end_cycle
+                    << " core=" << this->id()
+                    << " freq=" << dvfs_freq_to_string(dvfs_epoch_freq_state_)
+                    << " transition_active=" << (dvfs_epoch_transition_active_ ? "yes" : "no")
+                    << " | ";
+    write_mix(dvfs_pretty_log, "ibuf", ibuffer_snapshot);
+    dvfs_pretty_log << " | ";
+    write_mix(dvfs_pretty_log, "issued", dvfs_epoch_issued_mix_);
+    dvfs_pretty_log << " | ";
+    write_mix(dvfs_pretty_log, "committed", dvfs_epoch_committed_mix_);
+    dvfs_pretty_log << '\n';
+    dvfs_pretty_log.flush();
+  }
+
+  if (dvfs_csv_log.is_open()) {
+    dvfs_csv_log << dvfs_epoch_start_cycle_
+                 << ',' << epoch_end_cycle
+                 << ',' << this->id()
+                 << ',' << dvfs_freq_to_string(dvfs_epoch_freq_state_)
+                 << ',' << ibuffer_snapshot.memory
+                 << ',' << ibuffer_snapshot.int_compute
+                 << ',' << ibuffer_snapshot.float_compute
+                 << ',' << dvfs_epoch_issued_mix_.memory
+                 << ',' << dvfs_epoch_issued_mix_.int_compute
+                 << ',' << dvfs_epoch_issued_mix_.float_compute
+                 << ',' << dvfs_epoch_committed_mix_.memory
+                 << ',' << dvfs_epoch_committed_mix_.int_compute
+                 << ',' << dvfs_epoch_committed_mix_.float_compute
+                 << ',' << (dvfs_epoch_transition_active_ ? 1 : 0)
+                 << '\n';
+    dvfs_csv_log.flush();
+  }
+}
+
+
+void Core::dvfs_reset() {
+  dvfs_epoch_cycles_ = 1000;
+  // dvfs_boost_transition_cycles_ = 8; // removed since using look up table now
+  dvfs_epoch_start_cycle_ = 0;
+  dvfs_epoch_freq_state_ = DvfsFreqState::Base;
+  dvfs_boost_transition_remaining_ = 0;
+  dvfs_epoch_transition_active_ = false;
+  dvfs_ibuffer_mix_.assign(arch_.num_warps(), DvfsMixStats{});
+  dvfs_epoch_issued_mix_ = DvfsMixStats{};
+  dvfs_epoch_committed_mix_ = DvfsMixStats{};
+}
+
+void Core::dvfs_record_ibuffer_enqueue(instr_trace_t* trace) {
+  assert(trace != nullptr);
+  assert(trace->wid < dvfs_ibuffer_mix_.size());
+  dvfs_apply_mix_delta(&dvfs_ibuffer_mix_.at(trace->wid), dvfs_classify_instr(trace), 1);
+}
+
+void Core::dvfs_record_ibuffer_dequeue(instr_trace_t* trace) {
+  assert(trace != nullptr);
+  assert(trace->wid < dvfs_ibuffer_mix_.size());
+  dvfs_apply_mix_delta(&dvfs_ibuffer_mix_.at(trace->wid), dvfs_classify_instr(trace), -1);
+}
+
+void Core::dvfs_record_issue(instr_trace_t* trace) {
+  assert(trace != nullptr);
+  dvfs_apply_mix_delta(&dvfs_epoch_issued_mix_, dvfs_classify_instr(trace), 1);
+}
+
+void Core::dvfs_record_commit(instr_trace_t* trace) {
+  assert(trace != nullptr);
+  dvfs_apply_mix_delta(&dvfs_epoch_committed_mix_, dvfs_classify_instr(trace), 1);
+}
+
+
+
+// // finishe current opoch and start a new one. 
+
+// void Core::dvfs_update_epoch() {
+//   auto ibuffer_snapshot = dvfs_ibuffer_snapshot();
+//   dvfs_log_epoch(ibuffer_snapshot);
+
+//   auto next_freq_state = dvfs_predict_freq(ibuffer_snapshot);
+//   bool start_boost_transition = (next_freq_state == DvfsFreqState::High)
+//                              && (dvfs_epoch_freq_state_ != DvfsFreqState::High);
+
+//   dvfs_epoch_start_cycle_ = perf_stats_.cycles;
+//   dvfs_epoch_freq_state_ = next_freq_state;
+//   dvfs_epoch_transition_active_ = false;
+//   dvfs_epoch_issued_mix_ = DvfsMixStats{};
+//   dvfs_epoch_committed_mix_ = DvfsMixStats{};
+
+//   if (start_boost_transition) {
+//     dvfs_boost_transition_remaining_ = dvfs_boost_transition_cycles_;
+//   } else if (next_freq_state != DvfsFreqState::High) {
+//     dvfs_boost_transition_remaining_ = 0;
+//   }
+// }
+void Core::dvfs_update_epoch() {
+  auto ibuffer_snapshot = dvfs_ibuffer_snapshot();
+  dvfs_log_epoch(ibuffer_snapshot);
+
+  auto next_freq_state = dvfs_predict_freq(ibuffer_snapshot);
+
+  // 查表获取 transition 代价（所有方向，状态相同时返回 0）
+  uint32_t cost = dvfs_transition_cost(dvfs_epoch_freq_state_, next_freq_state);
+
+  dvfs_epoch_start_cycle_ = perf_stats_.cycles;
+  dvfs_epoch_freq_state_  = next_freq_state;
+  dvfs_epoch_transition_active_ = false;
+  dvfs_epoch_issued_mix_    = DvfsMixStats{};
+  dvfs_epoch_committed_mix_ = DvfsMixStats{};
+
+  // 统一设置 remaining，cost=0（不切换/相同状态）时 transition 自动不触发
+  dvfs_boost_transition_remaining_ = cost;
+}
+
+
+
+// added for look up table
+uint32_t Core::dvfs_transition_cost(DvfsFreqState from, DvfsFreqState to) {
+    //
+    // 3×3 查找表，单位：cycle
+    // 行 = 当前频率（from），列 = 目标频率（to）
+    // Low=0, Base=1, High=2
+    //
+    //                  To:Low   To:Base   To:High
+    // From: Low     [    0,      15,       30   ]
+    // From: Base    [    4,       0,       12   ]
+    // From: High    [    8,       5,        0   ]
+    //
+    // 设计原则：
+    //   升频（右上三角）代价大 → 需要先升电压，再 PLL 重锁
+    //   降频（左下三角）代价小 → 可以直接降频，电压慢慢跟上
+    //   Low→High 最贵，跨越两个电压级别
+    //   对角线 = 0，不切换就没有代价
+    //
+    static constexpr uint32_t kCostTable[3][3] = {
+        {  0,  15,  30 },   // from Low
+        {  4,   0,  12 },   // from Base
+        {  8,   5,   0 },   // from High
+    };
+    uint32_t f = static_cast<uint32_t>(from);
+    uint32_t t = static_cast<uint32_t>(to);
+    assert(f < 3 && t < 3);
+    return kCostTable[f][t];
+}
