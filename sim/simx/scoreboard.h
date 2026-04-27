@@ -103,6 +103,36 @@ public:
 		owners_.erase(reg_id);
 	}
 
+	// ------------------------------------------------------------------
+	// [DVFS scoreboard-aware] 让 DVFS 控制器看到流水线里"挂起的指令"
+	//   - 每个 owners_ 条目 = 一条已 issue 但还未 commit 的写回指令
+	//   - 用 FU 类型分类:LSU 多 → memory wait;FPU/ALU 多 → compute hazard
+	//   - O(in-flight count),每 epoch 调一次,开销可忽略
+	// ------------------------------------------------------------------
+	struct PendingSummary {
+		uint32_t total = 0;   // 总在飞写回指令数 (= owners_.size())
+		uint32_t alu   = 0;   // ALU 在飞数
+		uint32_t fpu   = 0;   // FPU 在飞数
+		uint32_t lsu   = 0;   // LSU 在飞数
+		uint32_t sfu   = 0;   // SFU 在飞数
+		uint32_t other = 0;   // VPU/TCU/etc.
+	};
+
+	PendingSummary pending_summary() const {
+		PendingSummary s;
+		s.total = static_cast<uint32_t>(owners_.size());
+		for (const auto& kv : owners_) {
+			switch (kv.second->fu_type) {
+			case FUType::ALU: ++s.alu; break;
+			case FUType::FPU: ++s.fpu; break;
+			case FUType::LSU: ++s.lsu; break;
+			case FUType::SFU: ++s.sfu; break;
+			default:          ++s.other; break;
+			}
+		}
+		return s;
+	}
+
 private:
 
   static uint32_t get_reg_id(const RegOpd& reg, uint32_t wid) {

@@ -198,7 +198,6 @@ public:
 private:
 
   //Following are added for DVFS
-
   enum class DvfsInstrClass {
     Neutral,
     Memory,
@@ -217,7 +216,39 @@ private:
     uint64_t int_compute = 0;
     uint64_t float_compute = 0;
   };
+
+    // 新增 1：FSM 状态 for DVFS V2
+  enum class DvfsFsmState {
+    Stable,          // S0 / S1 合并：稳态（Low/Base/High 由 freq_state 区分）
+    TransitionUp,    // S2：升频中，LSU 优先
+    PostBoost,       // S3：升频刚完成，FP 优先 200 cycle
+    TransitionDown,  // S4：降频中，LSU 优先
+    Defer            // S5：延迟降频观察期，LSU 优先 100 cycle
+  };
+
+  // 新增 2：issue 策略（让 issue() 根据状态选）
+  enum class DvfsIssuePolicy {
+    Normal,     // 默认 GTO 选所有 ready
+    LsuFirst,   // S2/S4/S5 用
+    FpFirst     // S3 用（优先发 FPU，filled with ALU/其它）
+  };
   //=============================
+
+  // ------------------------------------------------------------------
+  // [DVFS V4 Scoreboard-Aware] stall 原因分类
+  //   预测器现在不仅看 ibuffer 的成分，还要回答："为什么没在 issue?"
+  //   - NoWork: 真的没工作 → 触发 force-down，治 over-stay
+  //   - ComputeHazard: 算力被卡住（RAW hazard）→ 阻止 downgrade，治 kDownToLow 误降
+  //   - MemoryWait: 等 mem 回来 → 频率不影响 latency，HIGH 时允许降到 BASE 省能量
+  //   - Mixed/NoStall: 走原 predictor 决策
+  // ------------------------------------------------------------------
+  enum class DvfsStallReason : uint8_t {
+    NoStall,        // 本 epoch 有 issue 活动，不算 stall
+    NoWork,         // ibuf 空 + scoreboard 空 → 真空闲
+    MemoryWait,     // scoreboard 主要是 LSU pending
+    ComputeHazard,  // scoreboard 主要是 FPU/ALU pending
+    Mixed           // 各占一半，信号不清
+  };
 
   void schedule();
   void fetch();
@@ -237,13 +268,37 @@ private:
   DvfsMixStats dvfs_ibuffer_snapshot() const;  // total instr for different kind in the core, for entire core. 
   static void dvfs_apply_mix_delta(DvfsMixStats* stats, DvfsInstrClass instr_class, int64_t delta); //  a function to update DvfsMixStats 
   static DvfsInstrClass dvfs_classify_instr(instr_trace_t* trace);  // classify instructions
-  static DvfsFreqState dvfs_predict_freq(const DvfsMixStats& ibuffer_snapshot);   //use current i buffer status to predict freq. 
+  // [DVFS V3 P1+P2 / V4 P4] 新签名:多传 issued_mix + current_freq
+  //   - P1:空 ibuffer guard(total < kMinSampleSize)
+  //   - P2:双阈值滞回
+  //   - P4 (BFS fix): 当 ibuffer 样本不足,fallback 用本 epoch 的 issued_mix 作 signature
+  //          这样 issue rate = fetch rate 的 workload(BFS)不会因为 ibuf 永远空而卡在 LOW
+  static DvfsFreqState dvfs_predict_freq(const DvfsMixStats& ibuffer_snapshot,
+                                         const DvfsMixStats& issued_mix,
+                                         DvfsFreqState current_freq);
   static const char* dvfs_freq_to_string(DvfsFreqState state);   // conver the enum type to stinrg, fpr log.
   static bool dvfs_is_transition_lsu_candidate(instr_trace_t* trace);  // distinguish the instruction is LSU or not. 
 
-  // 新增这一行声明：
+  
   static uint32_t dvfs_transition_cost(DvfsFreqState from, DvfsFreqState to); // added for look up table/ 
-  //============================= 
+
+  // for DVFS V2
+  // M4 相关
+  void dvfs_record_inflight_enter(instr_trace_t* trace);  // issue 成功时 +1
+  void dvfs_record_inflight_exit(instr_trace_t* trace);   // commit eop 时 -1
+
+  // M3/M5/FSM 相关
+  void dvfs_fsm_tick();                // 每 cycle 调用，推进倒计时 / 状态切换
+  DvfsIssuePolicy dvfs_current_policy() const;  // issue() 查询当前策略
+  bool dvfs_safe_to_downscale() const;          // M4：in-flight FP 是否已排空
+  static const char* dvfs_state_to_string(DvfsFsmState state);  // 日志用
+  //=============================
+
+  // [DVFS V4 Scoreboard-Aware] 分类 stall 原因（每 epoch 调一次）
+  //   issued_total: 本 epoch 发射出去的总指令数，>0 直接判 NoStall
+  DvfsStallReason dvfs_classify_stall(uint64_t issued_total) const;
+  static const char* dvfs_stall_to_string(DvfsStallReason r);
+  //=============================
 
   uint32_t core_id_;
   Socket* socket_;
@@ -290,7 +345,36 @@ private:
   std::vector<DvfsMixStats> dvfs_ibuffer_mix_;
   DvfsMixStats dvfs_epoch_issued_mix_;
   DvfsMixStats dvfs_epoch_committed_mix_;
+
+  // For DVFS V2
+  // M4 相关
+  // --- M3/M5 FSM 相关 ---
+  DvfsFsmState dvfs_state_;                // 当前 FSM 状态
+  DvfsFreqState dvfs_target_freq_;         // S2/S4 的目标频率
+  uint32_t dvfs_post_boost_remaining_;     // M3：post-boost 倒计时（200 cycle）
+  uint32_t dvfs_defer_remaining_;          // M5：defer 倒计时（100 cycle）
+  uint32_t dvfs_defer_count_;              // M5：当前 downscale 决策已连续 defer 多少轮
+                                          //     超过阈值（比如 3）强制 abort 回 S1
+
+  // --- M4：in-flight 计数器（全 core 聚合，不按 warp 分）---
+  uint64_t dvfs_inflight_fp_;              // 只有 inflight_fp 影响 defer 决策
+  uint64_t dvfs_inflight_int_;             // 记录备用（log 用 / 未来扩展）
+  uint64_t dvfs_inflight_mem_;             // 同上
   //=============================
+
+  // [DVFS V3 P3] cooldown 计数器(单位:epoch 数)
+  //   每次启动一次 transition 后会被设成 kCooldownEpochs;
+  //   每个 epoch 递减 1;cooldown > 0 时常规切换被阻止,差 2 档的紧急切换放行。
+  uint64_t dvfs_cooldown_remaining_;
+
+  // ------------------------------------------------------------------
+  // [DVFS V4 Scoreboard-Aware] 状态变量
+  //   dvfs_last_stall_reason_: 上一 epoch 分类结果，存起来供 log 用
+  //   dvfs_idle_epoch_count_:  连续 NoWork epoch 计数，到阈值触发 force-down
+  //                            治 over-stay 问题
+  // ------------------------------------------------------------------
+  DvfsStallReason dvfs_last_stall_reason_;
+  uint32_t        dvfs_idle_epoch_count_;
 
   mutable PerfStats perf_stats_;
 

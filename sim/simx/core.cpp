@@ -75,6 +75,19 @@ Core::Core(const SimContext& ctx,
   , dvfs_ibuffer_mix_(arch.num_warps())
   , dvfs_epoch_issued_mix_()
   , dvfs_epoch_committed_mix_()
+
+
+  , dvfs_state_(DvfsFsmState::Stable)
+  , dvfs_target_freq_(DvfsFreqState::Base)
+  , dvfs_post_boost_remaining_(0)
+  , dvfs_defer_remaining_(0)
+  , dvfs_defer_count_(0)
+  , dvfs_inflight_fp_(0)
+  , dvfs_inflight_int_(0)
+  , dvfs_inflight_mem_(0)
+  , dvfs_cooldown_remaining_(0)     // [DVFS V3 P3] cooldown 初始化为 0
+  , dvfs_last_stall_reason_(DvfsStallReason::NoStall)  // [V4] 初始化无 stall
+  , dvfs_idle_epoch_count_(0)                          // [V4] idle 计数器从 0 起
   //=======================================
 
 
@@ -280,10 +293,12 @@ void Core::tick() {
   this->schedule();
 
 
-  if (dvfs_boost_transition_remaining_ != 0) {
-    dvfs_epoch_transition_active_ = true;
-    --dvfs_boost_transition_remaining_;
-  }
+  // if (dvfs_boost_transition_remaining_ != 0) {
+  //   dvfs_epoch_transition_active_ = true;
+  //   --dvfs_boost_transition_remaining_;
+  // }
+  // added for DVFS V2
+  this->dvfs_fsm_tick();   // ★ 替换原来的单计数器逻辑
 
   ++perf_stats_.cycles;
   if ((perf_stats_.cycles - dvfs_epoch_start_cycle_) >= dvfs_epoch_cycles_) {
@@ -448,28 +463,62 @@ void Core::issue() {
     }
 
     if (ready_set.any()) {
-      // added for DVFS
+      // // added for DVFS
+      // BitVector<> selected_ready_set = ready_set;
+
+      // if (dvfs_boost_transition_remaining_ != 0) {
+      //   // 升频和降频都优先发射 LSU 指令
+      //   // 原因：
+      //   //   升频时 → 把 compute 留在 ibuffer，等频率升上去再发，效益最大
+      //   //   降频时 → LSU 内存延迟长（几十~几百 cycle），足以掩盖 transition 代价
+      //   //             pipeline gate 期间内存请求仍在路上，不浪费
+      //   BitVector<> memory_ready_set(PER_ISSUE_WARPS);
+      //   for (uint32_t w = 0; w < PER_ISSUE_WARPS; ++w) {
+      //     if (!ready_set.test(w))
+      //       continue;
+      //     uint32_t wid = w * ISSUE_WIDTH + iw;
+      //     auto trace = ibuffers_.at(wid)->peek();
+      //     if (dvfs_is_transition_lsu_candidate(trace)) {
+      //       memory_ready_set.set(w);
+      //     }
+      //   }
+      //   // 如果有 LSU 指令就优先；如果没有则 fallback 到完整 ready_set，避免饿死
+      //   if (memory_ready_set.any()) {
+      //     selected_ready_set = memory_ready_set;
+      //   }
+      // }
+
       BitVector<> selected_ready_set = ready_set;
 
-      if (dvfs_boost_transition_remaining_ != 0) {
-        // 升频和降频都优先发射 LSU 指令
-        // 原因：
-        //   升频时 → 把 compute 留在 ibuffer，等频率升上去再发，效益最大
-        //   降频时 → LSU 内存延迟长（几十~几百 cycle），足以掩盖 transition 代价
-        //             pipeline gate 期间内存请求仍在路上，不浪费
+      auto policy = dvfs_current_policy();    // ★ 新增：问 FSM
+
+      if (policy == DvfsIssuePolicy::LsuFirst) {
+        // S2 / S4 / S5 都走这条路（原 M2 逻辑原封不动搬进来）
         BitVector<> memory_ready_set(PER_ISSUE_WARPS);
         for (uint32_t w = 0; w < PER_ISSUE_WARPS; ++w) {
-          if (!ready_set.test(w))
-            continue;
+          if (!ready_set.test(w)) continue;
           uint32_t wid = w * ISSUE_WIDTH + iw;
           auto trace = ibuffers_.at(wid)->peek();
           if (dvfs_is_transition_lsu_candidate(trace)) {
             memory_ready_set.set(w);
           }
         }
-        // 如果有 LSU 指令就优先；如果没有则 fallback 到完整 ready_set，避免饿死
         if (memory_ready_set.any()) {
           selected_ready_set = memory_ready_set;
+        }
+      } else if (policy == DvfsIssuePolicy::FpFirst) {
+        // ★ M3 新增：S3 post-boost 窗口，优先发 FPU
+        BitVector<> fp_ready_set(PER_ISSUE_WARPS);
+        for (uint32_t w = 0; w < PER_ISSUE_WARPS; ++w) {
+          if (!ready_set.test(w)) continue;
+          uint32_t wid = w * ISSUE_WIDTH + iw;
+          auto trace = ibuffers_.at(wid)->peek();
+          if (dvfs_classify_instr(trace) == DvfsInstrClass::FloatCompute) {
+            fp_ready_set.set(w);
+          }
+        }
+        if (fp_ready_set.any()) {
+          selected_ready_set = fp_ready_set;
         }
       }
 
@@ -524,6 +573,7 @@ void Core::issue() {
         }
         //added for DVFS.
         this->dvfs_record_issue(trace);
+        this->dvfs_record_inflight_enter(trace);   // ★ M4 新增：进入执行阶段 +1
         this->dvfs_record_ibuffer_dequeue(trace);
         ibuffer->pop();
       }
@@ -601,6 +651,7 @@ void Core::commit() {
       }
       // added for DVFS
       this->dvfs_record_commit(trace);
+      this->dvfs_record_inflight_exit(trace);      // ★ M4 新增：真正完成了，-1
       // track committed instructions
       perf_stats_.instrs += 1;
     #ifdef EXT_V_ENABLE
@@ -920,20 +971,88 @@ Core::DvfsInstrClass Core::dvfs_classify_instr(instr_trace_t* trace) {
   return DvfsInstrClass::Neutral;
 }
 
-Core::DvfsFreqState Core::dvfs_predict_freq(const DvfsMixStats& ibuffer_snapshot) {
-  uint64_t total = ibuffer_snapshot.memory
-                 + ibuffer_snapshot.int_compute
-                 + ibuffer_snapshot.float_compute;
-  double score = (1.0 * double(ibuffer_snapshot.int_compute)
-               + 2.0 * double(ibuffer_snapshot.float_compute))
+// ============================================================
+// [DVFS V3 + V4] 升级版预测器
+//   P1 —— 空 ibuffer guard:样本太少就保持当前频率,不做预测
+//          (修掉 total=0 时 score=0 → 误判 LOW 的 bug)
+//   P2 —— 双阈值滞回:升档阈值严格、降档阈值宽松,中间死区不切
+//   P4 —— issued_mix fallback (BFS fix):
+//          当 ibuffer 总数 < kMinSampleSize 时,不直接放弃,而是回退到
+//          用本 epoch 的 issued_mix 作为 signature。原因:BFS 这种 tight
+//          pipeline 的 workload,issue rate ≈ fetch rate,ibuffer 每次
+//          snapshot 都是空的,但 issued_mix 每 epoch 仍有几十条有效指令,
+//          足够当 workload signature 用。没这个 fallback,BFS 会在中段
+//          stuck 在 LOW 数百个 epoch(见 V4 BFS 日志 epoch 55-477)。
+// ============================================================
+Core::DvfsFreqState Core::dvfs_predict_freq(const DvfsMixStats& ibuffer_snapshot,
+                                            const DvfsMixStats& issued_mix,
+                                            DvfsFreqState current_freq) {
+  const uint64_t kMinSampleSize = 4;
+
+  uint64_t ibuf_total = ibuffer_snapshot.memory
+                      + ibuffer_snapshot.int_compute
+                      + ibuffer_snapshot.float_compute;
+
+  // ---- [P1 + P4] 样本源选择:优先 ibuffer(lookahead),不足时 fallback 到 issued ----
+  //   优先级理由:ibuffer 是"接下来要跑的",比 issued("刚才跑的")更前瞻。
+  //   只有当 ibuffer 样本不够时,才用 issued 垫底。
+  const DvfsMixStats* signature = &ibuffer_snapshot;
+  uint64_t total = ibuf_total;
+
+  if (ibuf_total < kMinSampleSize) {
+    uint64_t issued_total = issued_mix.memory
+                          + issued_mix.int_compute
+                          + issued_mix.float_compute;
+    if (issued_total >= kMinSampleSize) {
+      // Fallback 成立:用本 epoch 实际发射的成分代替
+      signature = &issued_mix;
+      total     = issued_total;
+    } else {
+      // ibuffer 和 issued 都没数据 → 真的没信号,保持当前频率
+      return current_freq;
+    }
+  }
+
+  // score 公式不变:FP 权重=2,INT 权重=1,MEM 权重=0;范围 [0, 2]
+  // 只是 signature 可能是 ibuffer 或 issued
+  double score = (1.0 * double(signature->int_compute)
+               + 2.0 * double(signature->float_compute))
                / double(std::max<uint64_t>(1, total));
-  if (score >= 0.8) {
-    return DvfsFreqState::High;
+
+  // ---- [P2] 双阈值滞回 ----
+  // 原单阈值:LOW/BASE 边界=0.35,BASE/HIGH 边界=0.80
+  // 现双阈值:在每条边界两侧 ±0.05 开出一个 0.10 宽的"死区",死区内保持当前档
+  //
+  //              LOW                BASE                   HIGH
+  //        |---------0.30--[死区]--0.40---------0.75--[死区]--0.85---------|
+  //                  ↑              ↑             ↑             ↑
+  //             BASE→LOW      LOW→BASE     HIGH→BASE      BASE→HIGH
+  //              (降)           (升)         (降)            (升)
+  const double kUpToBase   = 0.40;   // 升档触发:LOW → BASE
+  const double kUpToHigh   = 0.85;   // 升档触发:BASE/LOW → HIGH
+  const double kDownToBase = 0.75;   // 降档触发:HIGH → BASE
+  const double kDownToLow  = 0.30;   // 降档触发:BASE/HIGH → LOW
+
+  switch (current_freq) {
+    case DvfsFreqState::Low:
+      // 当前 LOW,只考虑升档(越级升到 HIGH 也允许)
+      if (score >= kUpToHigh) return DvfsFreqState::High;
+      if (score >= kUpToBase) return DvfsFreqState::Base;
+      return DvfsFreqState::Low;
+
+    case DvfsFreqState::Base:
+      // 当前 BASE,上下都要判
+      if (score >= kUpToHigh)  return DvfsFreqState::High;
+      if (score <  kDownToLow) return DvfsFreqState::Low;
+      return DvfsFreqState::Base;
+
+    case DvfsFreqState::High:
+      // 当前 HIGH,只考虑降档(越级降到 LOW 也允许)
+      if (score <  kDownToLow)  return DvfsFreqState::Low;
+      if (score <  kDownToBase) return DvfsFreqState::Base;
+      return DvfsFreqState::High;
   }
-  if (score <= 0.35) {
-    return DvfsFreqState::Low;
-  }
-  return DvfsFreqState::Base;
+  return current_freq;   // 防御性:理论不可达
 }
 
 const char* Core::dvfs_freq_to_string(DvfsFreqState state) {
@@ -947,6 +1066,76 @@ const char* Core::dvfs_freq_to_string(DvfsFreqState state) {
   default:
     assert(false);
     return "UNKNOWN";
+  }
+}
+
+// added for DVFS V2.
+const char* Core::dvfs_state_to_string(DvfsFsmState state) {
+  switch (state) {
+    case DvfsFsmState::Stable:         return "STABLE";
+    case DvfsFsmState::TransitionUp:   return "TRANS_UP";
+    case DvfsFsmState::PostBoost:      return "POST_BOOST";
+    case DvfsFsmState::TransitionDown: return "TRANS_DOWN";
+    case DvfsFsmState::Defer:          return "DEFER";
+    default:
+      assert(false);
+      return "UNKNOWN";
+  }
+}
+
+// ============================================================
+// [DVFS V4 Scoreboard-Aware] stall 原因分类
+//
+// 设计思路：
+//   ibuffer 的成分（int/fp/mem）只能告诉 DVFS "接下来想跑什么"，
+//   但回答不了 "为什么没在跑"。后者要看 scoreboard。
+//
+//   - 有 issue 活动                          → NoStall（信任原 predictor）
+//   - ibuf 空 + scoreboard 空                → NoWork（真闲，要降频省能量）
+//   - scoreboard 主导是 LSU                  → MemoryWait（频率不影响 latency）
+//   - scoreboard 主导是 FPU/ALU              → ComputeHazard（算力卡住，不能降）
+//   - 其它                                   → Mixed（信号不清，照原决策走）
+// ============================================================
+Core::DvfsStallReason Core::dvfs_classify_stall(uint64_t issued_total) const {
+  if (issued_total > 0) {
+    return DvfsStallReason::NoStall;
+  }
+
+  // ibuf 总条数（已 fetched & decoded、等 issue 的指令）
+  uint64_t ibuf_total = 0;
+  for (const auto& w : dvfs_ibuffer_mix_) {
+    ibuf_total += w.memory + w.int_compute + w.float_compute;
+  }
+
+  // scoreboard 里挂着的 in-flight 写回指令分类
+  auto sb = scoreboard_.pending_summary();
+
+  // 真空闲：前端、scoreboard 都空
+  if (ibuf_total == 0 && sb.total == 0) {
+    return DvfsStallReason::NoWork;
+  }
+
+  // 把 FP/ALU 合并成"compute pending"，对比 LSU
+  uint32_t compute_pending = sb.alu + sb.fpu;
+  if (sb.lsu > compute_pending) {
+    return DvfsStallReason::MemoryWait;
+  }
+  if (compute_pending > sb.lsu) {
+    return DvfsStallReason::ComputeHazard;
+  }
+  return DvfsStallReason::Mixed;
+}
+
+const char* Core::dvfs_stall_to_string(DvfsStallReason r) {
+  switch (r) {
+    case DvfsStallReason::NoStall:       return "NO_STALL";
+    case DvfsStallReason::NoWork:        return "NO_WORK";
+    case DvfsStallReason::MemoryWait:    return "MEM_WAIT";
+    case DvfsStallReason::ComputeHazard: return "COMPUTE_HZ";
+    case DvfsStallReason::Mixed:         return "MIXED";
+    default:
+      assert(false);
+      return "UNKNOWN";
   }
 }
 
@@ -1005,10 +1194,19 @@ void Core::dvfs_log_epoch(const DvfsMixStats& ibuffer_snapshot) const {
     return;
   }
 
+  // if (dvfs_pretty_log.is_open() && !pretty_header_written) {
+  //   dvfs_pretty_log << "# DVFS epoch log (human-readable)\n"
+  //                   << "# Fields: epoch, cycles, core, freq, transition_active | "
+  //                   << "ibuf(mem/int/float) | issued(mem/int/float) | committed(mem/int/float)\n";
+  //   pretty_header_written = true;
+  // }
+  // updated for DVFS V2.
   if (dvfs_pretty_log.is_open() && !pretty_header_written) {
     dvfs_pretty_log << "# DVFS epoch log (human-readable)\n"
-                    << "# Fields: epoch, cycles, core, freq, transition_active | "
-                    << "ibuf(mem/int/float) | issued(mem/int/float) | committed(mem/int/float)\n";
+                    << "# Fields: epoch, cycles, core, freq, state, defer_cnt, pb_rem, "
+                    << "transition_active | ibuf(mem/int/float) | issued(mem/int/float) | "
+                    << "committed(mem/int/float) | inflight(fp/int/mem) | "
+                    << "stall_reason, idle_cnt\n";    // ★ V4 新增
     pretty_header_written = true;
   }
 
@@ -1017,7 +1215,12 @@ void Core::dvfs_log_epoch(const DvfsMixStats& ibuffer_snapshot) const {
                  << "ibuf_mem,ibuf_int,ibuf_float,"
                  << "issued_mem,issued_int,issued_float,"
                  << "committed_mem,committed_int,committed_float,"
-                 << "transition_active\n";
+                 << "transition_active,"
+                 // added for DVFS V2.
+                 << "fsm_state,defer_count,post_boost_remaining,"        // ★ 新增
+                 << "inflight_fp,inflight_int,inflight_mem,"             // ★ 新增
+                 // [DVFS V4 Scoreboard-Aware]
+                 << "stall_reason,idle_epoch_count\n";                    // ★ V4 新增
     csv_header_written = true;
   }
 
@@ -1029,6 +1232,9 @@ void Core::dvfs_log_epoch(const DvfsMixStats& ibuffer_snapshot) const {
                     << " cycles=" << dvfs_epoch_start_cycle_ << '-' << epoch_end_cycle
                     << " core=" << this->id()
                     << " freq=" << dvfs_freq_to_string(dvfs_epoch_freq_state_)
+                    << " state=" << dvfs_state_to_string(dvfs_state_)         // ★ 新增
+                    << " defer_cnt=" << dvfs_defer_count_                     // ★ 新增
+                    << " pb_rem=" << dvfs_post_boost_remaining_               // ★ 新增
                     << " transition_active=" << (dvfs_epoch_transition_active_ ? "yes" : "no")
                     << " | ";
     write_mix(dvfs_pretty_log, "ibuf", ibuffer_snapshot);
@@ -1036,6 +1242,12 @@ void Core::dvfs_log_epoch(const DvfsMixStats& ibuffer_snapshot) const {
     write_mix(dvfs_pretty_log, "issued", dvfs_epoch_issued_mix_);
     dvfs_pretty_log << " | ";
     write_mix(dvfs_pretty_log, "committed", dvfs_epoch_committed_mix_);
+    dvfs_pretty_log << " | inflight(fp=" << dvfs_inflight_fp_                 // ★ 新增
+                    << ", int=" << dvfs_inflight_int_
+                    << ", mem=" << dvfs_inflight_mem_ << ')';
+    // [DVFS V4 Scoreboard-Aware]
+    dvfs_pretty_log << " | stall=" << dvfs_stall_to_string(dvfs_last_stall_reason_)
+                    << " idle_cnt=" << dvfs_idle_epoch_count_;
     dvfs_pretty_log << '\n';
     dvfs_pretty_log.flush();
   }
@@ -1055,6 +1267,16 @@ void Core::dvfs_log_epoch(const DvfsMixStats& ibuffer_snapshot) const {
                  << ',' << dvfs_epoch_committed_mix_.int_compute
                  << ',' << dvfs_epoch_committed_mix_.float_compute
                  << ',' << (dvfs_epoch_transition_active_ ? 1 : 0)
+                 // added for DVFS V2.
+                 << ',' << dvfs_state_to_string(dvfs_state_)       // ★ 新增
+                 << ',' << dvfs_defer_count_                       // ★ 新增
+                 << ',' << dvfs_post_boost_remaining_              // ★ 新增
+                 << ',' << dvfs_inflight_fp_                       // ★ 新增
+                 << ',' << dvfs_inflight_int_                      // ★ 新增
+                 << ',' << dvfs_inflight_mem_                      // ★ 新增
+                 // [DVFS V4 Scoreboard-Aware]
+                 << ',' << dvfs_stall_to_string(dvfs_last_stall_reason_)
+                 << ',' << dvfs_idle_epoch_count_
                  << '\n';
     dvfs_csv_log.flush();
   }
@@ -1071,6 +1293,25 @@ void Core::dvfs_reset() {
   dvfs_ibuffer_mix_.assign(arch_.num_warps(), DvfsMixStats{});
   dvfs_epoch_issued_mix_ = DvfsMixStats{};
   dvfs_epoch_committed_mix_ = DvfsMixStats{};
+
+  // for DVFS V2.
+  // ===== 下面是新加的（和你在 Step 1.3 加的成员一一对应）=====
+  dvfs_state_                = DvfsFsmState::Stable;    // FSM 起点是 Stable
+  dvfs_target_freq_          = DvfsFreqState::Base;     // 初始没有目标频率
+  dvfs_post_boost_remaining_ = 0;                       // M3 倒计时清零
+  dvfs_defer_remaining_      = 0;                       // M5 倒计时清零
+  dvfs_defer_count_          = 0;                       // defer 轮数清零
+
+  dvfs_inflight_fp_  = 0;                               // M4 计数器清零
+  dvfs_inflight_int_ = 0;
+  dvfs_inflight_mem_ = 0;
+
+  // [DVFS V3 P3] cooldown 清零,保证 reset 之后第一个 epoch 可以自由切换
+  dvfs_cooldown_remaining_ = 0;
+
+  // [DVFS V4 Scoreboard-Aware] 复位 stall 分类相关状态
+  dvfs_last_stall_reason_ = DvfsStallReason::NoStall;
+  dvfs_idle_epoch_count_  = 0;
 }
 
 void Core::dvfs_record_ibuffer_enqueue(instr_trace_t* trace) {
@@ -1119,23 +1360,146 @@ void Core::dvfs_record_commit(instr_trace_t* trace) {
 //     dvfs_boost_transition_remaining_ = 0;
 //   }
 // }
+// void Core::dvfs_update_epoch() {
+//   auto ibuffer_snapshot = dvfs_ibuffer_snapshot();
+//   dvfs_log_epoch(ibuffer_snapshot);
+
+//   auto next_freq_state = dvfs_predict_freq(ibuffer_snapshot);
+
+//   // 查表获取 transition 代价（所有方向，状态相同时返回 0）
+//   uint32_t cost = dvfs_transition_cost(dvfs_epoch_freq_state_, next_freq_state);
+
+//   dvfs_epoch_start_cycle_ = perf_stats_.cycles;
+//   dvfs_epoch_freq_state_  = next_freq_state;
+//   dvfs_epoch_transition_active_ = false;
+//   dvfs_epoch_issued_mix_    = DvfsMixStats{};
+//   dvfs_epoch_committed_mix_ = DvfsMixStats{};
+
+//   // 统一设置 remaining，cost=0（不切换/相同状态）时 transition 自动不触发
+//   dvfs_boost_transition_remaining_ = cost;
+// }
+
 void Core::dvfs_update_epoch() {
   auto ibuffer_snapshot = dvfs_ibuffer_snapshot();
+
+  // [DVFS V4 Scoreboard-Aware] 先分类 stall 原因,然后驱动后续决策
+  //   注意：必须用 reset 之前的 issued_mix 才能判断本 epoch 是否有 issue 活动
+  uint64_t issued_total = dvfs_epoch_issued_mix_.memory
+                        + dvfs_epoch_issued_mix_.int_compute
+                        + dvfs_epoch_issued_mix_.float_compute;
+  auto stall_reason = dvfs_classify_stall(issued_total);
+  dvfs_last_stall_reason_ = stall_reason;
+
+  // 维护 idle epoch 计数器（治 over-stay 用）
+  if (stall_reason == DvfsStallReason::NoWork) {
+    ++dvfs_idle_epoch_count_;
+  } else {
+    dvfs_idle_epoch_count_ = 0;
+  }
+
   dvfs_log_epoch(ibuffer_snapshot);
 
-  auto next_freq_state = dvfs_predict_freq(ibuffer_snapshot);
+  // [DVFS V3 P1+P2 / V4 P4] 把 issued_mix 也传进去
+  //   predictor 内部会先试 ibuffer(lookahead),不够再 fallback 到 issued
+  //   注意:必须在 dvfs_epoch_issued_mix_ 被 reset 之前调用(下面才 reset)
+  auto predicted_freq = dvfs_predict_freq(ibuffer_snapshot,
+                                          dvfs_epoch_issued_mix_,
+                                          dvfs_epoch_freq_state_);
 
-  // 查表获取 transition 代价（所有方向，状态相同时返回 0）
-  uint32_t cost = dvfs_transition_cost(dvfs_epoch_freq_state_, next_freq_state);
+  // epoch 边界：重置 per-epoch 统计，不管 FSM 状态都要做
+  dvfs_epoch_start_cycle_    = perf_stats_.cycles;
+  dvfs_epoch_issued_mix_     = DvfsMixStats{};
+  dvfs_epoch_committed_mix_  = DvfsMixStats{};
 
-  dvfs_epoch_start_cycle_ = perf_stats_.cycles;
-  dvfs_epoch_freq_state_  = next_freq_state;
-  dvfs_epoch_transition_active_ = false;
-  dvfs_epoch_issued_mix_    = DvfsMixStats{};
-  dvfs_epoch_committed_mix_ = DvfsMixStats{};
+  // [DVFS V3 P3] 每个 epoch 都递减 cooldown(不论 FSM 状态)
+  //              FSM transition 期间也会消耗 cooldown,让冷却时间覆盖整个切换过程
+  if (dvfs_cooldown_remaining_ > 0) {
+    --dvfs_cooldown_remaining_;
+  }
 
-  // 统一设置 remaining，cost=0（不切换/相同状态）时 transition 自动不触发
-  dvfs_boost_transition_remaining_ = cost;
+  // ★ 关键守卫：FSM 不在稳态（正在 transition/defer/post-boost）就忽略本次决策
+  //            避免中途打断 FSM
+  if (dvfs_state_ != DvfsFsmState::Stable) {
+    return;
+  }
+
+  // ============================================================
+  // [DVFS V4 Scoreboard-Aware] 用 stall_reason 修正 predicted_freq
+  // ============================================================
+  // (1) ComputeHazard：算力被 RAW hazard 卡住，不能降频
+  //     原 predictor 看到 "score 低 + issued 少" 会错判 LOW
+  //     scoreboard 告诉我们 FP/ALU 还在排队，降频只会拖更慢
+  if (stall_reason == DvfsStallReason::ComputeHazard
+      && static_cast<int>(predicted_freq) < static_cast<int>(dvfs_epoch_freq_state_)) {
+    predicted_freq = dvfs_epoch_freq_state_;   // 阻止任何降频
+  }
+
+  // (2) MemoryWait：等 mem latency，频率帮不上忙
+  //     当前 HIGH 而 predictor 仍想保持 HIGH，强制降到 BASE 省能
+  //     不直接降到 LOW，因为下条计算指令一回来还是要算
+  if (stall_reason == DvfsStallReason::MemoryWait
+      && dvfs_epoch_freq_state_ == DvfsFreqState::High
+      && predicted_freq == DvfsFreqState::High) {
+    predicted_freq = DvfsFreqState::Base;
+  }
+
+  // (3) NoWork：连续 N epoch 真空闲，强制降到 LOW
+  //     这是 over-stay 的根治方案：HIGH→LOW 差 2 档会自动走紧急通道
+  //     绕过 cooldown，立刻生效
+  static constexpr uint32_t kIdleForceDownThreshold = 3;
+  if (stall_reason == DvfsStallReason::NoWork
+      && dvfs_idle_epoch_count_ >= kIdleForceDownThreshold
+      && static_cast<int>(dvfs_epoch_freq_state_) > static_cast<int>(DvfsFreqState::Low)) {
+    predicted_freq = DvfsFreqState::Low;
+    dvfs_idle_epoch_count_ = 0;   // 触发后归零，避免 cooldown 期内反复触发
+  }
+  // ============================================================
+
+  // 稳态下：频率没变就什么也不做
+  if (predicted_freq == dvfs_epoch_freq_state_) {
+    return;
+  }
+
+  // [DVFS V3 P3] cooldown 检查 + 紧急通道
+  //   - 常规切换(差 1 档,如 BASE↔HIGH 或 BASE↔LOW):受 cooldown 约束
+  //   - 紧急切换(差 2 档,如 LOW↔HIGH):说明 workload 剧变,立刻放行,不等 cooldown
+  int freq_diff = static_cast<int>(predicted_freq) - static_cast<int>(dvfs_epoch_freq_state_);
+  if (freq_diff < 0) freq_diff = -freq_diff;
+  bool is_emergency = (freq_diff >= 2);
+  if (dvfs_cooldown_remaining_ > 0 && !is_emergency) {
+    return;   // 冷却期内,按兵不动
+  }
+
+  dvfs_target_freq_ = predicted_freq;
+
+  bool is_upscale = (static_cast<int>(predicted_freq)
+                   > static_cast<int>(dvfs_epoch_freq_state_));
+
+  if (is_upscale) {
+    // ---- 升频：立刻进 S2，不需要 defer ----
+    dvfs_state_ = DvfsFsmState::TransitionUp;
+    dvfs_boost_transition_remaining_ =
+        dvfs_transition_cost(dvfs_epoch_freq_state_, predicted_freq);
+  } else {
+    // ---- 降频：先看 in-flight FP ----
+    if (dvfs_safe_to_downscale()) {
+      // 没有 FP 残留 → 直接 S4 降
+      dvfs_state_ = DvfsFsmState::TransitionDown;
+      dvfs_boost_transition_remaining_ =
+          dvfs_transition_cost(dvfs_epoch_freq_state_, predicted_freq);
+    } else {
+      // ★ 有 FP 残留 → 进 S5 defer 等它 drain
+      dvfs_state_           = DvfsFsmState::Defer;
+      dvfs_defer_remaining_ = 100;
+      dvfs_defer_count_     = 0;
+    }
+  }
+
+  // [DVFS V3 P3] 刚启动一次 transition,设置 cooldown
+  //              接下来 kCooldownEpochs 个 epoch 内,常规切换会被阻止(紧急切换仍放行)
+  //              调大 → 更稳但响应慢;调小 → 更快但可能抖动
+  const uint64_t kCooldownEpochs = 5;
+  dvfs_cooldown_remaining_ = kCooldownEpochs;
 }
 
 
@@ -1167,4 +1531,138 @@ uint32_t Core::dvfs_transition_cost(DvfsFreqState from, DvfsFreqState to) {
     uint32_t t = static_cast<uint32_t>(to);
     assert(f < 3 && t < 3);
     return kCostTable[f][t];
+}
+
+void Core::dvfs_record_inflight_enter(instr_trace_t* trace) {
+  assert(trace != nullptr);
+  switch (dvfs_classify_instr(trace)) {
+    case DvfsInstrClass::FloatCompute:
+      ++dvfs_inflight_fp_;
+      break;
+    case DvfsInstrClass::IntCompute:
+      ++dvfs_inflight_int_;
+      break;
+    case DvfsInstrClass::Memory:
+      ++dvfs_inflight_mem_;
+      break;
+    case DvfsInstrClass::Neutral:
+      break;  // branch/csr/fence 等不计 in-flight
+  }
+}
+
+void Core::dvfs_record_inflight_exit(instr_trace_t* trace) {
+  assert(trace != nullptr);
+  switch (dvfs_classify_instr(trace)) {
+    case DvfsInstrClass::FloatCompute:
+      assert(dvfs_inflight_fp_ > 0);
+      --dvfs_inflight_fp_;
+      break;
+    case DvfsInstrClass::IntCompute:
+      assert(dvfs_inflight_int_ > 0);
+      --dvfs_inflight_int_;
+      break;
+    case DvfsInstrClass::Memory:
+      assert(dvfs_inflight_mem_ > 0);
+      --dvfs_inflight_mem_;
+      break;
+    case DvfsInstrClass::Neutral:
+      break;
+  }
+}
+
+bool Core::dvfs_safe_to_downscale() const {
+  // 只判断 FP：
+  //   - FP 指令在 high-freq 时延迟最短，降频伤害最大
+  //   - Mem 本身就是几十~几百 cycle，降频无所谓
+  //   - INT 各频率下差别很小
+  return dvfs_inflight_fp_ == 0;
+}
+
+
+void Core::dvfs_fsm_tick() {
+  switch (dvfs_state_) {
+
+    //-------------------- S2：升频中 --------------------
+    case DvfsFsmState::TransitionUp:
+      if (dvfs_boost_transition_remaining_ > 0) {
+        --dvfs_boost_transition_remaining_;
+      }
+      if (dvfs_boost_transition_remaining_ == 0) {
+        // 升频完成 → 真正切到 target 频率，进入 S3 post-boost
+        dvfs_epoch_freq_state_      = dvfs_target_freq_;
+        dvfs_state_                 = DvfsFsmState::PostBoost;
+        dvfs_post_boost_remaining_  = 200;   // M3 窗口
+      }
+      break;
+
+    //-------------------- S3：post-boost FP 优先窗口 --------------------
+    case DvfsFsmState::PostBoost:
+      if (dvfs_post_boost_remaining_ > 0) {
+        --dvfs_post_boost_remaining_;
+      }
+      if (dvfs_post_boost_remaining_ == 0) {
+        dvfs_state_ = DvfsFsmState::Stable;   // 窗口结束 → 回 S1 稳态
+      }
+      break;
+
+    //-------------------- S4：降频中 --------------------
+    case DvfsFsmState::TransitionDown:
+      if (dvfs_boost_transition_remaining_ > 0) {
+        --dvfs_boost_transition_remaining_;
+      }
+      if (dvfs_boost_transition_remaining_ == 0) {
+        dvfs_epoch_freq_state_ = dvfs_target_freq_;
+        dvfs_state_            = DvfsFsmState::Stable;
+      }
+      break;
+
+    //-------------------- S5：Defer 延迟降频 --------------------
+    case DvfsFsmState::Defer:
+      if (dvfs_defer_remaining_ > 0) {
+        --dvfs_defer_remaining_;
+      }
+      if (dvfs_defer_remaining_ == 0) {
+        // defer 窗口到期，重新判断
+        if (dvfs_safe_to_downscale()) {
+          // in-flight FP 已经排空 → 可以安全降频了
+          dvfs_state_ = DvfsFsmState::TransitionDown;
+          dvfs_boost_transition_remaining_ =
+              dvfs_transition_cost(dvfs_epoch_freq_state_, dvfs_target_freq_);
+          dvfs_defer_count_ = 0;
+        } else if (dvfs_defer_count_ + 1 >= 3) {
+          // ★ 自我纠错：连续 defer 3 轮还降不了
+          // 说明负载其实还是 FP-heavy → 放弃降频，保留 high-freq
+          dvfs_state_       = DvfsFsmState::Stable;
+          dvfs_target_freq_ = dvfs_epoch_freq_state_;  // 维持原频率
+          dvfs_defer_count_ = 0;
+        } else {
+          // 再 defer 一轮
+          ++dvfs_defer_count_;
+          dvfs_defer_remaining_ = 100;
+        }
+      }
+      break;
+
+    //-------------------- S0/S1：稳态 --------------------
+    case DvfsFsmState::Stable:
+    default:
+      break;
+  }
+
+  // 更新老的 flag，兼容 log 输出
+  dvfs_epoch_transition_active_ = (dvfs_state_ != DvfsFsmState::Stable);
+}
+
+Core::DvfsIssuePolicy Core::dvfs_current_policy() const {
+  switch (dvfs_state_) {
+    case DvfsFsmState::TransitionUp:    // S2
+    case DvfsFsmState::TransitionDown:  // S4
+    case DvfsFsmState::Defer:           // S5
+      return DvfsIssuePolicy::LsuFirst;
+    case DvfsFsmState::PostBoost:       // S3
+      return DvfsIssuePolicy::FpFirst;
+    case DvfsFsmState::Stable:
+    default:
+      return DvfsIssuePolicy::Normal;
+  }
 }
