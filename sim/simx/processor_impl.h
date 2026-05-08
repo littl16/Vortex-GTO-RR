@@ -46,6 +46,12 @@ public:
 
   PerfStats perf_stats() const;
 
+  // [DVFS Plan A]
+  // Used by Core::dvfs_fsm_tick() to retune DRAM tick rate when the core's
+  // freq_state changes. Returned pointer is owned by ProcessorImpl; never null
+  // after construction completes.
+  MemSim* memsim() const { return memsim_.get(); }
+
 private:
 
   void reset();

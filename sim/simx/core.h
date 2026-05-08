@@ -279,8 +279,26 @@ private:
   static const char* dvfs_freq_to_string(DvfsFreqState state);   // conver the enum type to stinrg, fpr log.
   static bool dvfs_is_transition_lsu_candidate(instr_trace_t* trace);  // distinguish the instruction is LSU or not. 
 
-  
-  static uint32_t dvfs_transition_cost(DvfsFreqState from, DvfsFreqState to); // added for look up table/ 
+
+  static uint32_t dvfs_transition_cost(DvfsFreqState from, DvfsFreqState to); // added for look up table/
+
+  // ------------------------------------------------------------------
+  // [DVFS Plan A]  Core-frequency boost via DRAM clock-ratio retune
+  //   We don't actually run the core pipeline N× faster. Instead we slow
+  //   the DRAM tick relative to the simulator's base clock so that, from
+  //   the core's view, mem latency stretches by N× — physically equivalent
+  //   to a core that is N× faster than DRAM.
+  //
+  //   ALL OTHER TIMING (epoch_cycles_, transition cost, post_boost,
+  //   defer, cooldown) STAYS ON BASE CLOCK — those represent absolute
+  //   physical time (PLL/VRM) or controller sampling, neither of which
+  //   should scale with core frequency.
+  //
+  //   dvfs_freq_to_boost_ratio  : map Low/Base/High → boost factor
+  //   dvfs_apply_boost_ratio_to_memsim : push current freq_state to MemSim
+  // ------------------------------------------------------------------
+  static float dvfs_freq_to_boost_ratio(DvfsFreqState state);
+  void dvfs_apply_boost_ratio_to_memsim();
 
   // for DVFS V2
   // M4 相关

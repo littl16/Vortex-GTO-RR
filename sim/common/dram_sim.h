@@ -29,6 +29,16 @@ public:
   // addr: per-channel block address
   void send_request(uint64_t addr, bool is_write, ResponseCallback response_cb, void* arg);
 
+  // [DVFS Plan A]
+  // Dynamically rescale DRAM tick rate to model "core frequency boost".
+  //   boost_ratio = f_core_current / f_core_base
+  //   - boost > 1 → DRAM appears slower from core's view (core is faster)
+  //   - boost < 1 → DRAM appears faster (core is slower)
+  // Internally we recompute scaled_dram_cycles_ = clock_ratio_base * boost * 1000.
+  // The base clock_ratio passed in the constructor is preserved as the reference;
+  // calling this function again with a new boost overwrites only the boost factor.
+  void set_boost_ratio(float boost_ratio);
+
 private:
 	class Impl;
 	Impl* impl_;

@@ -68,6 +68,11 @@ public:
 		dram_sim_.reset();
 	}
 
+	// [DVFS Plan A] forward boost ratio to the underlying DRAM model
+	void set_boost_ratio(float boost_ratio) {
+		dram_sim_.set_boost_ratio(boost_ratio);
+	}
+
 	void tick() {
 		dram_sim_.tick();
 
@@ -126,6 +131,11 @@ void MemSim::reset() {
 
 void MemSim::tick() {
   impl_->tick();
+}
+
+// [DVFS Plan A] public entry point used by Core::dvfs_fsm_tick()
+void MemSim::set_boost_ratio(float boost_ratio) {
+	impl_->set_boost_ratio(boost_ratio);
 }
 
 const MemSim::PerfStats &MemSim::perf_stats() const {

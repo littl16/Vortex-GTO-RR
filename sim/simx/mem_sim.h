@@ -46,6 +46,13 @@ public:
 
 	void tick();
 
+	// [DVFS Plan A]
+	// Adjust DRAM tick rate to model core frequency boost.
+	//   boost_ratio = f_core_current / f_core_base
+	// Forwarded to the underlying DramSim. Single-core simulations should call
+	// this from Core::dvfs_fsm_tick() whenever dvfs_epoch_freq_state_ changes.
+	void set_boost_ratio(float boost_ratio);
+
 	const PerfStats& perf_stats() const;
 
 private:

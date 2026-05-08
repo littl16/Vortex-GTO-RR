@@ -29,11 +29,44 @@
 #include "debug.h"
 #include "constants.h"
 
+// [DVFS Plan A]  Need ProcessorImpl::memsim() to retune DRAM clock ratio.
+//                Path: socket_ -> cluster() -> processor() -> memsim().
+#include "socket.h"
+#include "cluster.h"
+#include "processor_impl.h"
+#include "mem_sim.h"
+
 // added for log issed warp id.
 #include <fstream>
 
 
 using namespace vortex;
+
+// ============================================================
+// [DVFS Mode Switch]   (compile-time, mirrors ibuffer_arbs_ pattern)
+//
+// Switch to a new mode by uncommenting one line below and
+// recompiling: `make clean && make`.
+//
+//   - Auto       : full V4 DVFS controller (paper main result)
+//   - AlwaysHigh : freq forced to High (perf-first baseline)
+//   - AlwaysBase : freq forced to Base (neutral reference)
+//   - AlwaysLow  : freq forced to Low  (energy-floor reference)
+//
+// Plan A guarantees the chosen mode is physically faithful:
+// dvfs_apply_boost_ratio_to_memsim() retunes DRAM at reset
+// time, so always-* baselines see the *correct* DRAM-vs-core
+// ratio (e.g. always-High slows DRAM 4x, as in real silicon).
+//
+// `if constexpr` below means each binary is zero-overhead:
+// the unused branches are eliminated by the compiler.
+// ============================================================
+enum class DvfsRunMode { Auto, AlwaysHigh, AlwaysBase, AlwaysLow };
+
+static constexpr DvfsRunMode DVFS_RUN_MODE = DvfsRunMode::Auto;
+// static constexpr DvfsRunMode DVFS_RUN_MODE = DvfsRunMode::AlwaysHigh;
+// static constexpr DvfsRunMode DVFS_RUN_MODE = DvfsRunMode::AlwaysBase;
+// static constexpr DvfsRunMode DVFS_RUN_MODE = DvfsRunMode::AlwaysLow;
 
 Core::Core(const SimContext& ctx,
            const char* name,
@@ -1097,8 +1130,32 @@ const char* Core::dvfs_state_to_string(DvfsFsmState state) {
 //   - 其它                                   → Mixed（信号不清，照原决策走）
 // ============================================================
 Core::DvfsStallReason Core::dvfs_classify_stall(uint64_t issued_total) const {
+  // [Fix #B2]  scoreboard-aware NoStall
+  // -----------------------------------------------------------------
+  // 原 V4 实现:`issued_total > 0` 直接 NoStall。
+  // Corner case 漏洞:streaming workload (大量 mem load + 少量 FP 算 + RAW dep)
+  //   下,mem ops 虽然在 issue (issued_total > 0),但 FP 全部卡在 scoreboard
+  //   等 mem 回来。issued_total > 0 让我们误判 NoStall,绕过 ComputeHazard 保护,
+  //   predictor 看到 score 在死区附近就降到 Base。结果:FP 排队的同时核心降频,
+  //   critical path 被拉长。
+  //
+  // Fix:即使 issued > 0,如果 scoreboard 里有"严重"的 compute pending,
+  //      就升级判为 ComputeHazard。"严重"的阈值 kComputeHazardThreshold
+  //      经验值取 4 (大约半个 issue width × 平均流水线深度)。
+  // -----------------------------------------------------------------
+  auto sb = scoreboard_.pending_summary();
+  uint32_t compute_pending = sb.alu + sb.fpu;
+
+  static constexpr uint32_t kComputeHazardThreshold = 4;
+
   if (issued_total > 0) {
-    return DvfsStallReason::NoStall;
+    // 在跑指令 + compute 排队不严重 → 真的在工作
+    if (compute_pending < kComputeHazardThreshold) {
+      return DvfsStallReason::NoStall;
+    }
+    // 在跑指令 + compute 严重排队 → mem 在 streaming, FP/ALU 等 RAW
+    //   不能让降频 path 接管(原 V4 的 NoStall 会跳过 ComputeHazard 保护)
+    return DvfsStallReason::ComputeHazard;
   }
 
   // ibuf 总条数（已 fetched & decoded、等 issue 的指令）
@@ -1107,16 +1164,12 @@ Core::DvfsStallReason Core::dvfs_classify_stall(uint64_t issued_total) const {
     ibuf_total += w.memory + w.int_compute + w.float_compute;
   }
 
-  // scoreboard 里挂着的 in-flight 写回指令分类
-  auto sb = scoreboard_.pending_summary();
-
   // 真空闲：前端、scoreboard 都空
   if (ibuf_total == 0 && sb.total == 0) {
     return DvfsStallReason::NoWork;
   }
 
   // 把 FP/ALU 合并成"compute pending"，对比 LSU
-  uint32_t compute_pending = sb.alu + sb.fpu;
   if (sb.lsu > compute_pending) {
     return DvfsStallReason::MemoryWait;
   }
@@ -1168,116 +1221,143 @@ Core::DvfsMixStats Core::dvfs_ibuffer_snapshot() const {
 }
 
 
+// ============================================================
+// [Log v2]  DVFS epoch logger
+//
+// Time semantics (Plan A):
+//   - SimPlatform global tick = 1 base CPU clock period
+//   - perf_stats_.cycles      = wall-clock time elapsed (in base periods)
+//   - epoch_cycles            = wall-clock duration of this epoch
+//   - boost_ratio             = current_core_freq / base_core_freq
+//                               (0.5 Low, 1.0 Base, 4.0 High);
+//                               affects "core work done per wall-clock unit",
+//                               NOT the wall-clock advance rate itself
+//
+// Layout principle: KEY decision signals on the LEFT, fixed-width columns
+// for visual scanning and post-processing tools. ASCII only, no UTF-8.
+// ============================================================
 void Core::dvfs_log_epoch(const DvfsMixStats& ibuffer_snapshot) const {
   static std::ofstream dvfs_pretty_log;
   static std::ofstream dvfs_csv_log;
   static bool pretty_header_written = false;
   static bool csv_header_written = false;
 
-  auto write_mix = [](std::ostream& os, const char* label, const DvfsMixStats& stats) {
-    os << label
-       << "(mem=" << stats.memory
-       << ", int=" << stats.int_compute
-       << ", float=" << stats.float_compute
-       << ')';
-  };
-
   if (!dvfs_pretty_log.is_open()) {
     dvfs_pretty_log.open("simx_dvfs_epoch.log", std::ios::out);
   }
-
   if (!dvfs_csv_log.is_open()) {
     dvfs_csv_log.open("simx_dvfs_epoch.csv", std::ios::out);
   }
-
   if (!dvfs_pretty_log.is_open() && !dvfs_csv_log.is_open()) {
     return;
   }
 
-  // if (dvfs_pretty_log.is_open() && !pretty_header_written) {
-  //   dvfs_pretty_log << "# DVFS epoch log (human-readable)\n"
-  //                   << "# Fields: epoch, cycles, core, freq, transition_active | "
-  //                   << "ibuf(mem/int/float) | issued(mem/int/float) | committed(mem/int/float)\n";
-  //   pretty_header_written = true;
-  // }
-  // updated for DVFS V2.
+  // ---------- compute time-axis values once (used by both logs) ----------
+  uint64_t epoch_idx       = dvfs_epoch_start_cycle_ /
+                             std::max<uint64_t>(1, dvfs_epoch_cycles_);
+  uint64_t wall_start      = dvfs_epoch_start_cycle_;
+  uint64_t wall_end        = perf_stats_.cycles - 1;        // inclusive
+  uint64_t epoch_duration  = wall_end - wall_start + 1;     // = wall-clock units in this epoch
+  uint64_t wall_cumulative = perf_stats_.cycles;            // total wall-clock since reset
+  float    boost_ratio     = dvfs_freq_to_boost_ratio(dvfs_epoch_freq_state_);
+
+  // ============================================================
+  //  PRETTY LOG  (human-readable, fixed-width, key fields on left)
+  // ============================================================
   if (dvfs_pretty_log.is_open() && !pretty_header_written) {
-    dvfs_pretty_log << "# DVFS epoch log (human-readable)\n"
-                    << "# Fields: epoch, cycles, core, freq, state, defer_cnt, pb_rem, "
-                    << "transition_active | ibuf(mem/int/float) | issued(mem/int/float) | "
-                    << "committed(mem/int/float) | inflight(fp/int/mem) | "
-                    << "stall_reason, idle_cnt\n";    // ★ V4 新增
+    dvfs_pretty_log
+      << "# Vortex DVFS epoch log v2 (Plan A: DRAM clock-ratio scaling)\n"
+      << "# 1 wall-clock unit = 1 base CPU period (T_base)\n"
+      << "# boost_ratio: 0.5=Low, 1.0=Base, 4.0=High\n"
+      << "#   -> equivalent core cycles = epoch_cycles * boost_ratio\n"
+      << "#   -> wall-clock time         = epoch_cycles  (already wall-clock)\n"
+      << "# Fields are fixed-width; key decision signals appear on the left:\n"
+      << "#   ep | wall_start-wall_end dur cum | freq boost state stall | counters | mix\n";
     pretty_header_written = true;
   }
 
+  if (dvfs_pretty_log.is_open()) {
+    auto& os = dvfs_pretty_log;
+    os << "[ep="    << std::setw(6)  << epoch_idx
+       << " wall="  << std::setw(10) << wall_start
+       << '-'       << std::setw(10) << wall_end
+       << " dur="   << std::setw(5)  << epoch_duration
+       << " cum="   << std::setw(11) << wall_cumulative
+       << "] freq=" << std::left << std::setw(4) << dvfs_freq_to_string(dvfs_epoch_freq_state_) << std::right
+       << " boost=" << std::fixed << std::setprecision(2) << std::setw(4) << boost_ratio
+       << " state=" << std::left << std::setw(10) << dvfs_state_to_string(dvfs_state_)          << std::right
+       << " stall=" << std::left << std::setw(10) << dvfs_stall_to_string(dvfs_last_stall_reason_) << std::right
+       << " def="   << std::setw(2) << dvfs_defer_count_
+       << " pb="    << std::setw(4) << dvfs_post_boost_remaining_
+       << " trans=" << (dvfs_epoch_transition_active_ ? 'Y' : 'N')
+       << " idle="  << std::setw(2) << dvfs_idle_epoch_count_
+       << " core="  << std::setw(2) << this->id()
+       << " | ibuf(m="     << std::setw(5) << ibuffer_snapshot.memory
+       << ",i="            << std::setw(5) << ibuffer_snapshot.int_compute
+       << ",f="            << std::setw(5) << ibuffer_snapshot.float_compute
+       << ") issued(m="    << std::setw(6) << dvfs_epoch_issued_mix_.memory
+       << ",i="            << std::setw(6) << dvfs_epoch_issued_mix_.int_compute
+       << ",f="            << std::setw(6) << dvfs_epoch_issued_mix_.float_compute
+       << ") commit(m="    << std::setw(6) << dvfs_epoch_committed_mix_.memory
+       << ",i="            << std::setw(6) << dvfs_epoch_committed_mix_.int_compute
+       << ",f="            << std::setw(6) << dvfs_epoch_committed_mix_.float_compute
+       << ") inflight(fp=" << std::setw(4) << dvfs_inflight_fp_
+       << ",int="          << std::setw(4) << dvfs_inflight_int_
+       << ",mem="          << std::setw(4) << dvfs_inflight_mem_
+       << ')'
+       << '\n';
+    os.flush();
+  }
+
+  // ============================================================
+  //  CSV LOG  (machine-readable, key fields on left, schema-versioned)
+  // ============================================================
   if (dvfs_csv_log.is_open() && !csv_header_written) {
-    dvfs_csv_log << "cycle_start,cycle_end,core,predicted_freq,"
-                 << "ibuf_mem,ibuf_int,ibuf_float,"
-                 << "issued_mem,issued_int,issued_float,"
-                 << "committed_mem,committed_int,committed_float,"
-                 << "transition_active,"
-                 // added for DVFS V2.
-                 << "fsm_state,defer_count,post_boost_remaining,"        // ★ 新增
-                 << "inflight_fp,inflight_int,inflight_mem,"             // ★ 新增
-                 // [DVFS V4 Scoreboard-Aware]
-                 << "stall_reason,idle_epoch_count\n";                    // ★ V4 新增
+    dvfs_csv_log
+      << "# Vortex DVFS epoch log v2 (Plan A semantics).\n"
+      << "# wall_clock_* fields are in base CPU periods; 1 unit = T_base.\n"
+      << "# boost_ratio: 0.5=Low, 1.0=Base, 4.0=High.\n"
+      << "# equivalent_core_cycles_in_epoch = epoch_cycles * boost_ratio.\n"
+      << "# wall_clock_time_in_epoch        = epoch_cycles  (already wall-clock).\n"
+      << "epoch,wall_clock_start,wall_clock_end,epoch_cycles,wall_clock_cumulative,"
+      << "core,actual_freq,boost_ratio,fsm_state,stall_reason,"
+      << "defer_count,post_boost_remaining,transition_active,idle_epoch_count,"
+      << "ibuf_mem,ibuf_int,ibuf_float,"
+      << "issued_mem,issued_int,issued_float,"
+      << "committed_mem,committed_int,committed_float,"
+      << "inflight_fp,inflight_int,inflight_mem\n";
     csv_header_written = true;
   }
 
-  uint64_t epoch_idx = dvfs_epoch_start_cycle_ / std::max<uint64_t>(1, dvfs_epoch_cycles_);
-  uint64_t epoch_end_cycle = perf_stats_.cycles - 1;
-
-  if (dvfs_pretty_log.is_open()) {
-    dvfs_pretty_log << "epoch=" << epoch_idx
-                    << " cycles=" << dvfs_epoch_start_cycle_ << '-' << epoch_end_cycle
-                    << " core=" << this->id()
-                    << " freq=" << dvfs_freq_to_string(dvfs_epoch_freq_state_)
-                    << " state=" << dvfs_state_to_string(dvfs_state_)         // ★ 新增
-                    << " defer_cnt=" << dvfs_defer_count_                     // ★ 新增
-                    << " pb_rem=" << dvfs_post_boost_remaining_               // ★ 新增
-                    << " transition_active=" << (dvfs_epoch_transition_active_ ? "yes" : "no")
-                    << " | ";
-    write_mix(dvfs_pretty_log, "ibuf", ibuffer_snapshot);
-    dvfs_pretty_log << " | ";
-    write_mix(dvfs_pretty_log, "issued", dvfs_epoch_issued_mix_);
-    dvfs_pretty_log << " | ";
-    write_mix(dvfs_pretty_log, "committed", dvfs_epoch_committed_mix_);
-    dvfs_pretty_log << " | inflight(fp=" << dvfs_inflight_fp_                 // ★ 新增
-                    << ", int=" << dvfs_inflight_int_
-                    << ", mem=" << dvfs_inflight_mem_ << ')';
-    // [DVFS V4 Scoreboard-Aware]
-    dvfs_pretty_log << " | stall=" << dvfs_stall_to_string(dvfs_last_stall_reason_)
-                    << " idle_cnt=" << dvfs_idle_epoch_count_;
-    dvfs_pretty_log << '\n';
-    dvfs_pretty_log.flush();
-  }
-
   if (dvfs_csv_log.is_open()) {
-    dvfs_csv_log << dvfs_epoch_start_cycle_
-                 << ',' << epoch_end_cycle
-                 << ',' << this->id()
-                 << ',' << dvfs_freq_to_string(dvfs_epoch_freq_state_)
-                 << ',' << ibuffer_snapshot.memory
-                 << ',' << ibuffer_snapshot.int_compute
-                 << ',' << ibuffer_snapshot.float_compute
-                 << ',' << dvfs_epoch_issued_mix_.memory
-                 << ',' << dvfs_epoch_issued_mix_.int_compute
-                 << ',' << dvfs_epoch_issued_mix_.float_compute
-                 << ',' << dvfs_epoch_committed_mix_.memory
-                 << ',' << dvfs_epoch_committed_mix_.int_compute
-                 << ',' << dvfs_epoch_committed_mix_.float_compute
-                 << ',' << (dvfs_epoch_transition_active_ ? 1 : 0)
-                 // added for DVFS V2.
-                 << ',' << dvfs_state_to_string(dvfs_state_)       // ★ 新增
-                 << ',' << dvfs_defer_count_                       // ★ 新增
-                 << ',' << dvfs_post_boost_remaining_              // ★ 新增
-                 << ',' << dvfs_inflight_fp_                       // ★ 新增
-                 << ',' << dvfs_inflight_int_                      // ★ 新增
-                 << ',' << dvfs_inflight_mem_                      // ★ 新增
-                 // [DVFS V4 Scoreboard-Aware]
-                 << ',' << dvfs_stall_to_string(dvfs_last_stall_reason_)
-                 << ',' << dvfs_idle_epoch_count_
-                 << '\n';
+    dvfs_csv_log
+      << epoch_idx
+      << ',' << wall_start
+      << ',' << wall_end
+      << ',' << epoch_duration
+      << ',' << wall_cumulative
+      << ',' << this->id()
+      << ',' << dvfs_freq_to_string(dvfs_epoch_freq_state_)
+      << ',' << std::fixed << std::setprecision(2) << boost_ratio
+      << ',' << dvfs_state_to_string(dvfs_state_)
+      << ',' << dvfs_stall_to_string(dvfs_last_stall_reason_)
+      << ',' << dvfs_defer_count_
+      << ',' << dvfs_post_boost_remaining_
+      << ',' << (dvfs_epoch_transition_active_ ? 1 : 0)
+      << ',' << dvfs_idle_epoch_count_
+      << ',' << ibuffer_snapshot.memory
+      << ',' << ibuffer_snapshot.int_compute
+      << ',' << ibuffer_snapshot.float_compute
+      << ',' << dvfs_epoch_issued_mix_.memory
+      << ',' << dvfs_epoch_issued_mix_.int_compute
+      << ',' << dvfs_epoch_issued_mix_.float_compute
+      << ',' << dvfs_epoch_committed_mix_.memory
+      << ',' << dvfs_epoch_committed_mix_.int_compute
+      << ',' << dvfs_epoch_committed_mix_.float_compute
+      << ',' << dvfs_inflight_fp_
+      << ',' << dvfs_inflight_int_
+      << ',' << dvfs_inflight_mem_
+      << '\n';
     dvfs_csv_log.flush();
   }
 }
@@ -1312,6 +1392,28 @@ void Core::dvfs_reset() {
   // [DVFS V4 Scoreboard-Aware] 复位 stall 分类相关状态
   dvfs_last_stall_reason_ = DvfsStallReason::NoStall;
   dvfs_idle_epoch_count_  = 0;
+
+  // [DVFS Mode Switch] always-* 模式强制覆盖 freq_state.
+  //   注意:必须在 dvfs_apply_boost_ratio_to_memsim() 之前设,
+  //         这样 DRAM ratio 会自动被拨到对应位置 (Plan A 物理保真)。
+  if constexpr (DVFS_RUN_MODE == DvfsRunMode::AlwaysHigh) {
+    dvfs_epoch_freq_state_ = DvfsFreqState::High;
+    dvfs_target_freq_      = DvfsFreqState::High;
+  } else if constexpr (DVFS_RUN_MODE == DvfsRunMode::AlwaysBase) {
+    dvfs_epoch_freq_state_ = DvfsFreqState::Base;
+    dvfs_target_freq_      = DvfsFreqState::Base;
+  } else if constexpr (DVFS_RUN_MODE == DvfsRunMode::AlwaysLow) {
+    dvfs_epoch_freq_state_ = DvfsFreqState::Low;
+    dvfs_target_freq_      = DvfsFreqState::Low;
+  }
+  // Auto 模式:不动,保留上面已设的 Base 默认值
+
+  // [DVFS Plan A] 复位 DRAM boost 到当前 freq_state 对应的 ratio
+  //   - Auto       : 1.0 (Base)
+  //   - AlwaysHigh : 4.0 (DRAM 显得慢 4x,模拟 core 升频 4x)
+  //   - AlwaysBase : 1.0
+  //   - AlwaysLow  : 0.5 (DRAM 显得快 2x,模拟 core 降频 2x)
+  dvfs_apply_boost_ratio_to_memsim();
 }
 
 void Core::dvfs_record_ibuffer_enqueue(instr_trace_t* trace) {
@@ -1382,6 +1484,38 @@ void Core::dvfs_record_commit(instr_trace_t* trace) {
 void Core::dvfs_update_epoch() {
   auto ibuffer_snapshot = dvfs_ibuffer_snapshot();
 
+  // ============================================================
+  // [DVFS Mode Switch]  always-* 模式短路
+  //   - 仍然分类 stall + 写 log,这样 baseline CSV 列结构和 Auto 一致
+  //   - 不跑 predictor / cooldown / FSM transition,freq 永远固定
+  //   - 仍然 reset epoch stats,防止累计溢出
+  // ============================================================
+  if constexpr (DVFS_RUN_MODE != DvfsRunMode::Auto) {
+    uint64_t issued_total_const = dvfs_epoch_issued_mix_.memory
+                                + dvfs_epoch_issued_mix_.int_compute
+                                + dvfs_epoch_issued_mix_.float_compute;
+    auto stall_reason_const = dvfs_classify_stall(issued_total_const);
+    dvfs_last_stall_reason_ = stall_reason_const;
+    if (stall_reason_const == DvfsStallReason::NoWork) {
+      ++dvfs_idle_epoch_count_;
+    } else {
+      dvfs_idle_epoch_count_ = 0;
+    }
+
+    dvfs_log_epoch(ibuffer_snapshot);
+
+    // reset per-epoch stats (与 Auto 模式相同)
+    dvfs_epoch_start_cycle_       = perf_stats_.cycles;
+    dvfs_epoch_issued_mix_        = DvfsMixStats{};
+    dvfs_epoch_committed_mix_     = DvfsMixStats{};
+    dvfs_epoch_transition_active_ = false;
+    return;
+  }
+
+  // ============================================================
+  // 以下是 Auto 模式的完整 V4 决策逻辑(原有代码)
+  // ============================================================
+
   // [DVFS V4 Scoreboard-Aware] 先分类 stall 原因,然后驱动后续决策
   //   注意：必须用 reset 之前的 issued_mix 才能判断本 epoch 是否有 issue 活动
   uint64_t issued_total = dvfs_epoch_issued_mix_.memory
@@ -1410,6 +1544,9 @@ void Core::dvfs_update_epoch() {
   dvfs_epoch_start_cycle_    = perf_stats_.cycles;
   dvfs_epoch_issued_mix_     = DvfsMixStats{};
   dvfs_epoch_committed_mix_  = DvfsMixStats{};
+  // [Log fix] transition_active 是 epoch 内 sticky,在新 epoch 开始时清零
+  //           (此处在 log_epoch 之后执行,所以 log 已经读到正确的旧值)
+  dvfs_epoch_transition_active_ = false;
 
   // [DVFS V3 P3] 每个 epoch 都递减 cooldown(不论 FSM 状态)
   //              FSM transition 期间也会消耗 cooldown,让冷却时间覆盖整个切换过程
@@ -1443,15 +1580,34 @@ void Core::dvfs_update_epoch() {
     predicted_freq = DvfsFreqState::Base;
   }
 
-  // (3) NoWork：连续 N epoch 真空闲，强制降到 LOW
-  //     这是 over-stay 的根治方案：HIGH→LOW 差 2 档会自动走紧急通道
-  //     绕过 cooldown，立刻生效
+  // (3) NoWork: 连续 N epoch 真空闲,强制降到 LOW
+  //     这是 over-stay 的根治方案: HIGH→LOW 差 2 档会自动走紧急通道
+  //     绕过 cooldown,立刻生效
+  //
+  // [Fix 2026-04] 加严"真闲"判断条件,避免误触
+  //   - 之前: 仅看 NO_WORK + idle_count >= 3
+  //   - 问题: kernel warm-up / kernel 间隙也会产生 NO_WORK,但流水线
+  //          可能还有 in-flight 工作 / ibuf 还有指令在等 issue,**这种
+  //          "暂时性空闲"不是真闲**,误降会拖慢 workload (sgemm pathology)
+  //   - 修复: 必须 in-flight 全空 + ibuf 全空,才算真闲
   static constexpr uint32_t kIdleForceDownThreshold = 3;
+
+  // 计算 ibuf 总条数(所有 warp 的 mem+int+float)
+  uint64_t ibuf_total_for_idle_check = 0;
+  for (const auto& w : dvfs_ibuffer_mix_) {
+    ibuf_total_for_idle_check += w.memory + w.int_compute + w.float_compute;
+  }
+  bool truly_idle = (dvfs_inflight_fp_  == 0)
+                 && (dvfs_inflight_int_ == 0)
+                 && (dvfs_inflight_mem_ == 0)
+                 && (ibuf_total_for_idle_check == 0);
+
   if (stall_reason == DvfsStallReason::NoWork
       && dvfs_idle_epoch_count_ >= kIdleForceDownThreshold
+      && truly_idle
       && static_cast<int>(dvfs_epoch_freq_state_) > static_cast<int>(DvfsFreqState::Low)) {
     predicted_freq = DvfsFreqState::Low;
-    dvfs_idle_epoch_count_ = 0;   // 触发后归零，避免 cooldown 期内反复触发
+    dvfs_idle_epoch_count_ = 0;   // 触发后归零,避免 cooldown 期内反复触发
   }
   // ============================================================
 
@@ -1503,6 +1659,61 @@ void Core::dvfs_update_epoch() {
 }
 
 
+
+// ============================================================
+// [DVFS Plan A]  Map freq state → DRAM boost factor
+// ------------------------------------------------------------
+// boost_ratio = f_core_current / f_core_base
+//   Low  = 0.5×  → DRAM appears 2× faster (core is slower)
+//   Base = 1.0×  → no change (the simulator's reference state)
+//   High = 4.0×  → DRAM appears 4× slower (core is boosted 4×)
+// These numbers are deliberate design choices, not hardware-derived.
+// They MUST stay consistent with whatever values the predictor /
+// transition_cost / post_boost windows are tuned against.
+// ============================================================
+float Core::dvfs_freq_to_boost_ratio(DvfsFreqState state) {
+  switch (state) {
+    case DvfsFreqState::Low:  return 0.5f;
+    case DvfsFreqState::Base: return 1.0f;
+    case DvfsFreqState::High: return 4.0f;
+  }
+  return 1.0f;   // defensive: unreachable
+}
+
+// ============================================================
+// [DVFS Plan A]  Push current freq_state down to the shared MemSim.
+//   Called whenever dvfs_epoch_freq_state_ ACTUALLY changes:
+//     - dvfs_reset()                       → boost = 1.0 (Base)
+//     - TransitionUp completes in FSM      → boost = boost(target)
+//     - TransitionDown completes in FSM    → boost = boost(target)
+//
+//   The traversal socket_ → cluster() → processor() → memsim() relies on
+//   ProcessorImpl::memsim() being non-null after construction. This is
+//   guaranteed because memsim_ is created BEFORE clusters in
+//   ProcessorImpl::ProcessorImpl(), so by the time any Core sees a tick,
+//   memsim_ is already alive.
+//
+//   Multi-core caveat: MemSim is shared across cores within a cluster.
+//   This function unconditionally overwrites the boost factor, so on a
+//   multi-core run it will race between cores at different freq states.
+//   Single-core experiments (this project's setup) are unaffected.
+// ============================================================
+void Core::dvfs_apply_boost_ratio_to_memsim() {
+  // Hard-fail on broken wiring instead of silently no-oping. If any link in
+  // socket_ → cluster → processor → memsim is null, DVFS would be silently
+  // dead (freq state still ticks, log still writes, but DRAM never retunes
+  // and the user has no way to detect it). Assert at the first call so any
+  // wiring breakage shows up immediately at startup, not as mysteriously
+  // bad energy numbers in a paper run.
+  assert(socket_ != nullptr);
+  auto* cluster = socket_->cluster();
+  assert(cluster != nullptr);
+  auto* processor = cluster->processor();
+  assert(processor != nullptr);
+  auto* memsim = processor->memsim();
+  assert(memsim != nullptr);
+  memsim->set_boost_ratio(dvfs_freq_to_boost_ratio(dvfs_epoch_freq_state_));
+}
 
 // added for look up table
 uint32_t Core::dvfs_transition_cost(DvfsFreqState from, DvfsFreqState to) {
@@ -1580,6 +1791,13 @@ bool Core::dvfs_safe_to_downscale() const {
 
 
 void Core::dvfs_fsm_tick() {
+  // [DVFS Mode Switch] always-* 模式:freq 永远不变,FSM 完全不用跑
+  //   dvfs_state_ 保持 Stable (init 默认值) → issue() 走 Normal 策略
+  //   dvfs_epoch_freq_state_ 在 reset 时已被强制设为目标频率
+  if constexpr (DVFS_RUN_MODE != DvfsRunMode::Auto) {
+    return;
+  }
+
   switch (dvfs_state_) {
 
     //-------------------- S2：升频中 --------------------
@@ -1590,6 +1808,9 @@ void Core::dvfs_fsm_tick() {
       if (dvfs_boost_transition_remaining_ == 0) {
         // 升频完成 → 真正切到 target 频率，进入 S3 post-boost
         dvfs_epoch_freq_state_      = dvfs_target_freq_;
+        // [DVFS Plan A] 频率刚切完才动 DRAM:transition 期间 PLL/VRM 物理上还没稳定,
+        //               core 也跑不快,所以延迟到这一刻同步给 MemSim 是物理正确的。
+        this->dvfs_apply_boost_ratio_to_memsim();
         dvfs_state_                 = DvfsFsmState::PostBoost;
         dvfs_post_boost_remaining_  = 200;   // M3 窗口
       }
@@ -1612,6 +1833,8 @@ void Core::dvfs_fsm_tick() {
       }
       if (dvfs_boost_transition_remaining_ == 0) {
         dvfs_epoch_freq_state_ = dvfs_target_freq_;
+        // [DVFS Plan A] 同 TransitionUp:降频完成的瞬间才真正改 DRAM ratio。
+        this->dvfs_apply_boost_ratio_to_memsim();
         dvfs_state_            = DvfsFsmState::Stable;
       }
       break;
@@ -1625,10 +1848,37 @@ void Core::dvfs_fsm_tick() {
         // defer 窗口到期，重新判断
         if (dvfs_safe_to_downscale()) {
           // in-flight FP 已经排空 → 可以安全降频了
-          dvfs_state_ = DvfsFsmState::TransitionDown;
-          dvfs_boost_transition_remaining_ =
-              dvfs_transition_cost(dvfs_epoch_freq_state_, dvfs_target_freq_);
-          dvfs_defer_count_ = 0;
+          //
+          // [Fix #3] BUT: dvfs_target_freq_ was decided when we first entered
+          // Defer, possibly 100~300 cycle ago. If a workload burst arrived
+          // during that window the original "downscale" target is now stale.
+          // Re-query the predictor BEFORE committing, and only proceed if it
+          // still wants to downscale (target < current). Otherwise abort the
+          // downscale and stay Stable.
+          //
+          // Predictor input notes:
+          //   - ibuffer_snapshot: live, reflects current pipeline state
+          //   - dvfs_epoch_issued_mix_: partial (mid-epoch) but still useful
+          //                             as fallback signal source
+          auto fresh_target = dvfs_predict_freq(
+              dvfs_ibuffer_snapshot(),
+              dvfs_epoch_issued_mix_,
+              dvfs_epoch_freq_state_);
+          bool still_wants_downscale =
+              static_cast<int>(fresh_target) < static_cast<int>(dvfs_epoch_freq_state_);
+          if (still_wants_downscale) {
+            // commit to the (possibly revised) downscale target
+            dvfs_target_freq_ = fresh_target;
+            dvfs_state_ = DvfsFsmState::TransitionDown;
+            dvfs_boost_transition_remaining_ =
+                dvfs_transition_cost(dvfs_epoch_freq_state_, dvfs_target_freq_);
+            dvfs_defer_count_ = 0;
+          } else {
+            // workload changed during defer; abort downscale, stay where we are
+            dvfs_state_       = DvfsFsmState::Stable;
+            dvfs_target_freq_ = dvfs_epoch_freq_state_;
+            dvfs_defer_count_ = 0;
+          }
         } else if (dvfs_defer_count_ + 1 >= 3) {
           // ★ 自我纠错：连续 defer 3 轮还降不了
           // 说明负载其实还是 FP-heavy → 放弃降频，保留 high-freq
@@ -1649,8 +1899,13 @@ void Core::dvfs_fsm_tick() {
       break;
   }
 
-  // 更新老的 flag，兼容 log 输出
-  dvfs_epoch_transition_active_ = (dvfs_state_ != DvfsFsmState::Stable);
+  // [Log fix] dvfs_epoch_transition_active_ 现在是 epoch 内 sticky:
+  //   - 这里只 SET (true),不会清零
+  //   - 在 dvfs_update_epoch 的 reset 块中(log_epoch 之后)清零
+  //   语义变成 "this epoch had any transition activity",和 log 字段名一致。
+  if (dvfs_state_ != DvfsFsmState::Stable) {
+    dvfs_epoch_transition_active_ = true;
+  }
 }
 
 Core::DvfsIssuePolicy Core::dvfs_current_policy() const {

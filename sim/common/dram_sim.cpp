@@ -46,6 +46,12 @@ private:
 	uint32_t cpu_channel_size_;
 	uint64_t cpu_cycles_;
 	uint32_t scaled_dram_cycles_;
+	// [DVFS Plan A]
+	//   clock_ratio_base_  : original ratio passed at construction; never modified.
+	//   boost_ratio_       : current core boost factor, initially 1.0.
+	//   scaled_dram_cycles_ = clock_ratio_base_ * boost_ratio_ * tick_cycles_.
+	float clock_ratio_base_;
+	float boost_ratio_;
 	static const uint32_t tick_cycles_ = 1000;
 	static const uint32_t dram_channel_size_ = 16; // 128 bits
 	std::queue<mem_req_t> pending_reqs_;
@@ -109,7 +115,10 @@ public:
 		ramulator_memorysystem_->connect_frontend(ramulator_frontend_);
 
 		cpu_channel_size_ = channel_size;
-		scaled_dram_cycles_ = static_cast<uint64_t>(clock_ratio * tick_cycles_);
+		// [DVFS Plan A] keep base ratio so set_boost_ratio() can recompute on demand
+		clock_ratio_base_ = clock_ratio;
+		boost_ratio_      = 1.0f;
+		scaled_dram_cycles_ = static_cast<uint32_t>(clock_ratio_base_ * boost_ratio_ * tick_cycles_);
 		this->reset();
 	}
 
@@ -126,6 +135,13 @@ public:
 		cpu_cycles_ = 0;
 		pending_reqs_ = std::queue<mem_req_t>();
 		pending_rsps_ = std::queue<mem_rsp_t>();
+		// [DVFS Plan A] reset boost back to 1.0 (= Base) on every fresh sim run.
+		//   Core::dvfs_reset() will call set_boost_ratio() again right after this
+		//   to push its own freq_state, but doing it here too means MemSim is
+		//   self-consistent even without a Core driving it.
+		boost_ratio_       = 1.0f;
+		scaled_dram_cycles_ = static_cast<uint32_t>(clock_ratio_base_ * boost_ratio_ * tick_cycles_);
+		if (scaled_dram_cycles_ == 0) scaled_dram_cycles_ = 1;
 	}
 
 	void tick() {
@@ -136,6 +152,26 @@ public:
 			ramulator_memorysystem_->tick();
 			cpu_cycles_ -= scaled_dram_cycles_;
 		}
+	}
+
+	// [DVFS Plan A]
+	// Recompute scaled_dram_cycles_ to model the current core boost factor.
+	// Note: cpu_cycles_ accumulator is intentionally NOT reset here. It still
+	// represents real CPU time elapsed since the last DRAM tick; the next DRAM
+	// tick will simply happen against the new threshold, which is the correct
+	// behaviour (no time-machine effects on the accumulator).
+	void set_boost_ratio(float boost_ratio) {
+		if (boost_ratio <= 0.0f) {
+			// guard against pathological values; treat as base
+			boost_ratio = 1.0f;
+		}
+		boost_ratio_ = boost_ratio;
+		uint32_t new_threshold = static_cast<uint32_t>(clock_ratio_base_ * boost_ratio_ * tick_cycles_);
+		// scaled_dram_cycles_ must be > 0, otherwise the while-loop in tick() spins forever
+		if (new_threshold == 0) {
+			new_threshold = 1;
+		}
+		scaled_dram_cycles_ = new_threshold;
 	}
 
 	void send_request(uint64_t addr, bool is_write, ResponseCallback response_cb, void* arg) {
@@ -180,4 +216,9 @@ void DramSim::tick() {
 
 void DramSim::send_request(uint64_t addr, bool is_write, ResponseCallback callback, void* arg) {
   impl_->send_request(addr, is_write, callback, arg);
+}
+
+// [DVFS Plan A] forward to Impl
+void DramSim::set_boost_ratio(float boost_ratio) {
+  impl_->set_boost_ratio(boost_ratio);
 }
